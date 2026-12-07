@@ -137,7 +137,14 @@ impl Database {
 
         let token_manager = match secret_path {
             Some(p) => {
-                Some(TokenManager::from_file(p, Algorithm::HS256)?.with_issuer(&server_id))
+                // CNSA 2.0 が求める SHA-384 以上に合わせて HS512 で発行する。
+                // HS256 は旧バージョンで発行済みのトークンを期限まで受け入れる
+                // ための移行措置で、検証にだけ使う。
+                Some(
+                    TokenManager::from_file(p, Algorithm::HS512)?
+                        .with_legacy_algorithms(&[Algorithm::HS256])
+                        .with_issuer(&server_id),
+                )
             }
             None => None,
         };

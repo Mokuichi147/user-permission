@@ -19,14 +19,18 @@ user-permission-core = { path = "crates/user-permission-core", version = "0.4.0"
 user-permission = { path = "crates/user-permission", version = "0.4.0" }
 
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "macros", "migrate", "chrono"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros", "migrate", "chrono"] }
 argon2 = "0.5"
 password-hash = { version = "0.5", features = ["alloc"] }
 jsonwebtoken = "9"
 axum = "0.7"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "cors"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# TLS の暗号プロバイダは relay.rs で aws-lc-rs を明示的に渡す (ポスト量子
+# ハイブリッド鍵交換 X25519MLKEM768 のため)。ring は有効にしない。
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23.40", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+webpki-roots = "1"
 askama = "0.12"
 askama_axum = "0.4"
 serde = { version = "1", features = ["derive"] }
