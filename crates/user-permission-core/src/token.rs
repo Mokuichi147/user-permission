@@ -43,6 +43,9 @@ pub struct TokenManager {
     /// クレームとして付与し、検証時にも一致を要求する。これにより同じ
     /// 署名鍵を使い回した別サーバーのトークンを拒否できる。
     issuer: Option<String>,
+    /// 発行には使わず、検証だけ受け入れる旧アルゴリズム。署名アルゴリズムを
+    /// 切り替えたとき、移行前に発行済みのトークンを有効期限まで使えるようにする。
+    legacy_algorithms: Vec<Algorithm>,
 }
 
 impl TokenManager {
@@ -51,11 +54,20 @@ impl TokenManager {
             secret: secret.into(),
             algorithm,
             issuer: None,
+            legacy_algorithms: Vec::new(),
         }
     }
 
     pub fn from_file(path: impl AsRef<Path>, algorithm: Algorithm) -> Result<Self> {
         Ok(Self::new(load_or_create_secret(path)?, algorithm))
+    }
+
+    /// 検証時にだけ受け入れる旧アルゴリズムを設定する (発行は常に
+    /// `algorithm` で行う)。同じ鍵を使う HMAC 系 (HS256 / HS384 / HS512)
+    /// 同士でのみ有効。
+    pub fn with_legacy_algorithms(mut self, algorithms: &[Algorithm]) -> Self {
+        self.legacy_algorithms = algorithms.to_vec();
+        self
     }
 
     /// 発行元サーバー識別子 (server_id) を設定する。
@@ -133,6 +145,9 @@ impl TokenManager {
     /// Returns the raw decoded claim map (matching PyJWT's `decode` behaviour).
     pub fn verify_token(&self, token: &str) -> Result<Map<String, Value>> {
         let mut validation = Validation::new(self.algorithm);
+        validation
+            .algorithms
+            .extend(self.legacy_algorithms.iter().copied());
         validation.required_spec_claims.clear();
         validation.required_spec_claims.insert("exp".to_string());
         if let Some(iss) = &self.issuer {
@@ -214,6 +229,30 @@ mod tests {
             .create_token(uuid::Uuid::now_v7(), "alice", Duration::from_secs(60), None)
             .unwrap();
         assert!(strict.verify_token(&token).is_err());
+    }
+
+    #[test]
+    fn legacy_algorithm_accepted_only_when_configured() {
+        // HS256 から HS512 へ移行したサーバーでも、移行前の HS256 トークンを
+        // 期限まで受け入れる。設定しなければ拒否する。
+        let old = TokenManager::new("shared-secret", Algorithm::HS256);
+        let token = old
+            .create_token(uuid::Uuid::now_v7(), "alice", Duration::from_secs(60), None)
+            .unwrap();
+
+        let strict = TokenManager::new("shared-secret", Algorithm::HS512);
+        assert!(strict.verify_token(&token).is_err());
+
+        let migrating = TokenManager::new("shared-secret", Algorithm::HS512)
+            .with_legacy_algorithms(&[Algorithm::HS256]);
+        assert!(migrating.verify_token(&token).is_ok());
+
+        // 新規発行は HS512 で行われる。
+        let new_token = migrating
+            .create_token(uuid::Uuid::now_v7(), "alice", Duration::from_secs(60), None)
+            .unwrap();
+        let header = jsonwebtoken::decode_header(&new_token).unwrap();
+        assert_eq!(header.alg, Algorithm::HS512);
     }
 
     #[test]

@@ -45,5 +45,6 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
-reqwest = { workspace = true }
+# テストの HTTP クライアントは reqwest 既定の暗号プロバイダ (ring) で十分。
+reqwest = { workspace = true, features = ["rustls-tls"] }
 uuid = { workspace = true }

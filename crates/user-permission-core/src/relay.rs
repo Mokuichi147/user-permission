@@ -27,7 +27,9 @@ impl RelayBackend {
         let parsed = url::Url::parse(url)?;
         let base_url = parsed.as_str().trim_end_matches('/').to_string();
         Ok(Self {
-            client: reqwest::Client::builder().build()?,
+            client: reqwest::Client::builder()
+                .use_preconfigured_tls(tls_client_config(webpki_root_store())?)
+                .build()?,
             base_url,
             token: RwLock::new(None),
             client_creds: RwLock::new(None),
@@ -341,9 +343,147 @@ impl RelayBackend {
     }
 }
 
+/// リレー先への HTTPS 接続に使う TLS 設定を組み立てる。
+///
+/// 暗号プロバイダとして aws-lc-rs を明示的に渡し、鍵交換ではポスト量子
+/// ハイブリッド方式 `X25519MLKEM768` を最優先で提示する。リレーの通信路には
+/// パスワードやクライアントシークレット、トークンが流れるため、通信を今
+/// 記録して将来解読する攻撃 (harvest now, decrypt later) への対策になる。
+/// 接続先が ML-KEM に未対応でも、従来の X25519 / ECDHE で接続できる。
+///
+/// プロトコルは TLS 1.3 に限定する (NSA の勧告 "Immediate Actions to Push
+/// Toward Post-Quantum" に沿う)。ハイブリッド鍵交換は TLS 1.3 でしか使えず、
+/// TLS 1.2 への格下げを許すとポスト量子の保護が外れるため。
+///
+/// プロセス全体の既定プロバイダは変更しない (ライブラリ利用側の設定を
+/// 尊重するため)。
+pub(crate) fn tls_client_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig> {
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| Error::InvalidArgument(format!("TLS configuration error: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // reqwest 自身が組み立てる場合と同じ ALPN (http2 機能は無効なので HTTP/1.1 のみ)。
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// reqwest の `rustls-tls` 既定と同じ信頼アンカー (Mozilla のルート証明書集)。
+fn webpki_root_store() -> rustls::RootCertStore {
+    rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_config_prefers_post_quantum_hybrid() {
+        let config = tls_client_config(webpki_root_store()).unwrap();
+        let groups: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+        // 未対応サーバー向けに従来方式も残っていること。
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
+
+    /// 自己署名証明書でローカルの TLS サーバーを立て、指定した鍵交換
+    /// グループ・プロトコルだけを許可した状態でハンドシェイクする。
+    /// 成功すれば合意した (プロトコル, 鍵交換グループ) を返す。
+    async fn handshake(
+        server_groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+        server_versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> std::io::Result<(rustls::ProtocolVersion, rustls::NamedGroup)> {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+
+        let mut server_provider = rustls::crypto::aws_lc_rs::default_provider();
+        server_provider.kx_groups = server_groups.to_vec();
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
+            .with_protocol_versions(server_versions)
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // 失敗ケースではサーバー側のハンドシェイクもエラーになる。
+            if let Ok(mut tls) = acceptor.accept(tcp).await {
+                let mut buf = [0u8; 1];
+                let _ = tls.read_exact(&mut buf).await;
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(roots).unwrap()));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let result = match connector.connect(name, tcp).await {
+            Ok(mut tls) => {
+                let conn = tls.get_ref().1;
+                let version = conn.protocol_version().expect("protocol negotiated");
+                let group = conn
+                    .negotiated_key_exchange_group()
+                    .expect("key exchange group negotiated")
+                    .name();
+                tls.write_all(b"x").await.unwrap();
+                Ok((version, group))
+            }
+            Err(e) => Err(e),
+        };
+        server.await.unwrap();
+        result
+    }
+
+    const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+
+    #[tokio::test]
+    async fn handshake_uses_hybrid_kx_when_server_supports_it() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (version, group) = handshake(
+            &[kx_group::X25519MLKEM768, kx_group::X25519],
+            rustls::DEFAULT_VERSIONS,
+        )
+        .await
+        .unwrap();
+        assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn handshake_falls_back_to_classical_kx() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (_, group) = handshake(&[kx_group::X25519], TLS13_ONLY).await.unwrap();
+        assert_eq!(group, rustls::NamedGroup::X25519);
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_tls12_only_server() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        // ハイブリッド鍵交換の使えない TLS 1.2 への格下げは許さない。
+        let result = handshake(&[kx_group::X25519MLKEM768, kx_group::X25519], TLS12_ONLY).await;
+        assert!(result.is_err());
+    }
 
     #[test]
     fn resolve_auth_prefers_override() {
