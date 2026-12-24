@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use user_permission_core::{
-    Database, GroupUpdate, PasswordPolicy, Principal, UserUpdate, SCOPE_USERS_READ,
+    Database, Error, GroupUpdate, PasswordPolicy, Principal, UserUpdate, SCOPE_USERS_READ,
 };
 
 async fn open_test_db() -> (Database, tempfile::TempDir) {
@@ -24,6 +24,17 @@ async fn open_test_db_with_policy(policy: PasswordPolicy) -> (Database, tempfile
     (db, dir)
 }
 
+/// 最初のユーザーは管理者になり、最後の管理者は無効化も削除もできない。対象を
+/// 自由に変更できる一般ユーザーにするため、先に別の管理者を作っておく。
+async fn open_test_db_with_admin() -> (Database, tempfile::TempDir) {
+    let (db, dir) = open_test_db().await;
+    db.users()
+        .create("root", "pw-123456", "Root", None)
+        .await
+        .unwrap();
+    (db, dir)
+}
+
 #[tokio::test]
 async fn first_user_auto_admin() {
     let (db, _dir) = open_test_db().await;
@@ -40,7 +51,7 @@ async fn first_user_auto_admin() {
 
 #[tokio::test]
 async fn user_crud() {
-    let (db, _dir) = open_test_db().await;
+    let (db, _dir) = open_test_db_with_admin().await;
     let alice = db
         .users()
         .create("alice", "pw-123456", "Alice", None)
@@ -77,7 +88,7 @@ async fn user_crud() {
     assert_eq!(updated.display_name, "Alice Smith");
 
     let users = db.users().list_all(None).await.unwrap();
-    assert_eq!(users.len(), 1);
+    assert_eq!(users.len(), 2);
 
     let deleted = db.users().delete(alice.id, None).await.unwrap();
     assert!(deleted);
@@ -278,7 +289,7 @@ async fn password_change_revokes_existing_token() {
 
 #[tokio::test]
 async fn deactivation_revokes_token_even_after_reactivation() {
-    let (db, _dir) = open_test_db().await;
+    let (db, _dir) = open_test_db_with_admin().await;
     let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
     let token = db
         .login("alice", "pw-123456", Duration::from_secs(60))
@@ -661,7 +672,7 @@ async fn local_login_service_and_resolve_principal_classifies_service_token() {
 
 #[tokio::test]
 async fn local_resolve_principal_rejects_inactive_user() {
-    let (db, _dir) = open_test_db().await;
+    let (db, _dir) = open_test_db_with_admin().await;
     let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
     let token = db
         .login("alice", "pw-123456", Duration::from_secs(60))
@@ -688,4 +699,43 @@ async fn local_resolve_principal_rejects_inactive_user() {
         .await
         .unwrap();
     assert!(db.resolve_principal(&token).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn last_active_admin_is_protected() {
+    let (db, _dir) = open_test_db().await;
+    let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap(); // admin
+    let bob = db.users().create("bob", "pw-123456", "", None).await.unwrap();
+    let deactivate = || UserUpdate {
+        is_active: Some(false),
+        ..Default::default()
+    };
+    let is_last_admin = |r: Result<(), Error>| matches!(r, Err(Error::LastAdmin));
+
+    assert!(is_last_admin(db.users().set_admin(alice.id, false, None).await.map(drop)));
+
+    // 無効化された管理者は「残っている管理者」に数えない。
+    db.users().set_admin(bob.id, true, None).await.unwrap();
+    db.users().update(bob.id, deactivate(), None).await.unwrap();
+    assert!(is_last_admin(db.users().update(alice.id, deactivate(), None).await.map(drop)));
+    assert!(is_last_admin(db.users().delete(alice.id, None).await.map(drop)));
+    assert!(db.users().get_by_id(alice.id, None).await.unwrap().unwrap().is_active);
+
+    // 管理者数に影響しない変更は妨げない。
+    assert!(db.users().delete(bob.id, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn concurrent_demotions_leave_one_admin() {
+    let (db, _dir) = open_test_db().await;
+    let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
+    let bob = db.users().create("bob", "pw-123456", "", None).await.unwrap();
+    db.users().set_admin(bob.id, true, None).await.unwrap();
+
+    let (users_a, users_b) = (db.users(), db.users());
+    let (a, b) = tokio::join!(
+        users_a.set_admin(alice.id, false, None),
+        users_b.set_admin(bob.id, false, None),
+    );
+    assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(), 1);
 }

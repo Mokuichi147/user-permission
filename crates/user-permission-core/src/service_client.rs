@@ -48,6 +48,26 @@ impl ServiceClient {
             last_used_at: row.try_get("last_used_at")?,
         })
     }
+
+    /// 有効で、かつ `expires_at` を過ぎていないか。
+    pub(crate) fn is_usable(&self) -> bool {
+        if !self.is_active {
+            return false;
+        }
+        let Some(expires_at) = &self.expires_at else {
+            return true;
+        };
+        let parsed = DateTime::parse_from_rfc3339(expires_at)
+            .map(|d| d.with_timezone(&Utc))
+            .or_else(|_| {
+                chrono::NaiveDateTime::parse_from_str(expires_at, "%Y-%m-%d %H:%M:%S")
+                    .map(|n| n.and_utc())
+            });
+        match parsed {
+            Ok(exp) => Utc::now() < exp,
+            Err(_) => true,
+        }
+    }
 }
 
 /// Reject any scope that is not part of [`ALL_SCOPES`]. This is what guarantees
@@ -129,8 +149,8 @@ impl ServiceClientManager {
         row.as_ref().map(ServiceClient::from_row).transpose()
     }
 
-    /// Revoke a client by deleting it. Already-issued tokens remain valid until
-    /// they expire, but no new tokens can be obtained.
+    /// Revoke a client by deleting it. Already-issued tokens stop working
+    /// immediately, because the client is looked up on every verification.
     pub async fn delete(&self, id: i64) -> Result<bool> {
         let local = self.backend.as_local()?;
         let res = sqlx::query("DELETE FROM service_clients WHERE id = ?")
@@ -141,7 +161,8 @@ impl ServiceClientManager {
     }
 
     /// Replace a client's secret, returning the new plaintext secret. Returns
-    /// `None` if no client with `id` exists.
+    /// `None` if no client with `id` exists. Tokens already issued with the old
+    /// secret remain valid until they expire; delete the client to cut them off.
     pub async fn rotate_secret(&self, id: i64) -> Result<Option<String>> {
         let local = self.backend.as_local()?;
         let secret = format!("{SECRET_PREFIX}{}", random_hex(32));
@@ -192,21 +213,8 @@ impl ServiceClientManager {
         let Some(client) = self.get_by_client_id(client_id).await? else {
             return Ok(None);
         };
-        if !client.is_active {
+        if !client.is_usable() {
             return Ok(None);
-        }
-        if let Some(expires_at) = &client.expires_at {
-            if let Ok(exp) = DateTime::parse_from_rfc3339(expires_at)
-                .map(|d| d.with_timezone(&Utc))
-                .or_else(|_| {
-                    chrono::NaiveDateTime::parse_from_str(expires_at, "%Y-%m-%d %H:%M:%S")
-                        .map(|n| n.and_utc())
-                })
-            {
-                if Utc::now() >= exp {
-                    return Ok(None);
-                }
-            }
         }
 
         let row = sqlx::query("SELECT secret_hash FROM service_clients WHERE id = ?")

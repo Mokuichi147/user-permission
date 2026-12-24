@@ -270,7 +270,9 @@ impl RelayBackend {
         Ok(Some(resp.json().await?))
     }
 
-    /// Returns `true` if status is 204 (No Content).
+    /// Returns `true` for 204 (No Content) and `false` for 404. Anything else —
+    /// a refusal (401/403), a conflict such as removing the last admin (409), or
+    /// a server error — is an `Err`, so callers never mistake it for "not found".
     pub(crate) async fn request_no_content(
         &self,
         method: &str,
@@ -279,9 +281,18 @@ impl RelayBackend {
         auth: Option<&str>,
     ) -> Result<bool> {
         let resp = self.send(method, path, body, auth).await?;
-        Ok(resp.status() == reqwest::StatusCode::NO_CONTENT)
+        match resp.status().as_u16() {
+            204 => Ok(true),
+            404 => Ok(false),
+            status => Err(Error::Relay {
+                status,
+                body: resp.text().await.unwrap_or_default(),
+            }),
+        }
     }
 
+    /// Returns `true` for `expected`, and `false` for 404 / 409 (missing target
+    /// or already present). Anything else is an `Err`.
     pub(crate) async fn request_no_content_strict(
         &self,
         method: &str,
@@ -291,7 +302,14 @@ impl RelayBackend {
         expected: u16,
     ) -> Result<bool> {
         let resp = self.send(method, path, body, auth).await?;
-        Ok(resp.status().as_u16() == expected)
+        match resp.status().as_u16() {
+            status if status == expected => Ok(true),
+            404 | 409 => Ok(false),
+            status => Err(Error::Relay {
+                status,
+                body: resp.text().await.unwrap_or_default(),
+            }),
+        }
     }
 
     async fn send(

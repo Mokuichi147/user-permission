@@ -22,6 +22,7 @@ mod database;
 mod error;
 mod group;
 mod password;
+mod policy;
 mod relay;
 mod service_client;
 mod token;
@@ -33,6 +34,7 @@ pub use group::{Group, GroupManager, GroupUpdate};
 pub use password::{
     validate as validate_password, PasswordPolicy, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
 };
+pub use policy::{Access, Action};
 pub use service_client::{
     validate_scopes, ServiceClient, ServiceClientManager, ALL_SCOPES, SCOPE_GROUPS_READ,
     SCOPE_USERS_READ,

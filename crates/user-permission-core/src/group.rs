@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::database::Backend;
 use crate::error::{Error, Result};
+use crate::policy::AdminGuardedTx;
 use crate::user::User;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,7 +229,9 @@ impl GroupManager {
                     };
                 }
                 q = q.bind(group_id);
-                q.execute(&local.pool).await?;
+                let mut guarded = AdminGuardedTx::begin(&local.pool).await?;
+                q.execute(&mut *guarded.tx).await?;
+                guarded.commit().await?;
                 self.get_by_id(group_id, token).await
             }
             Backend::Relay(relay) => {
@@ -259,10 +262,12 @@ impl GroupManager {
         match &*self.backend {
             Backend::Local(local) => {
                 local.verify_if_present(token)?;
+                let mut guarded = AdminGuardedTx::begin(&local.pool).await?;
                 let res = sqlx::query("DELETE FROM groups WHERE id = ?")
                     .bind(group_id)
-                    .execute(&local.pool)
+                    .execute(&mut *guarded.tx)
                     .await?;
+                guarded.commit().await?;
                 Ok(res.rows_affected() > 0)
             }
             Backend::Relay(relay) => {
@@ -320,11 +325,13 @@ impl GroupManager {
         match &*self.backend {
             Backend::Local(local) => {
                 local.verify_if_present(token)?;
+                let mut guarded = AdminGuardedTx::begin(&local.pool).await?;
                 let res = sqlx::query("DELETE FROM user_groups WHERE user_id = ? AND group_id = ?")
                     .bind(user_id.to_string())
                     .bind(group_id)
-                    .execute(&local.pool)
+                    .execute(&mut *guarded.tx)
                     .await?;
+                guarded.commit().await?;
                 Ok(res.rows_affected() > 0)
             }
             Backend::Relay(relay) => {

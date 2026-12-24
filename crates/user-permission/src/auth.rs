@@ -3,28 +3,22 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, StatusCode};
 use std::sync::Arc;
-use user_permission_core::{Principal, User, SCOPE_GROUPS_READ, SCOPE_USERS_READ};
+use user_permission_core::{Access, Action, Principal, User};
 
 use crate::error::ApiError;
 use crate::state::AppState;
+
+/// 有効なトークンを持つ呼び出し元 (ユーザーまたはサービスクライアント)。
+/// 認証だけを行う。操作の可否はハンドラが [`require`] で判定する。
+pub struct Caller(pub Access);
 
 /// Bearer-token authentication extractor. Resolves to the current `User` by
 /// verifying the JWT and looking the user up in the database. Service tokens
 /// (machine-to-machine clients) are rejected — they have no backing user.
 pub struct AuthUser(pub User);
 
-/// Like `AuthUser` but additionally enforces that the user is in an admin group.
+/// Like `AuthUser` but additionally enforces that the user is an administrator.
 pub struct AdminUser(pub User);
-
-/// Read access to the user directory: an authenticated user (handlers narrow
-/// non-admins to their own record), or a service client holding the
-/// `users:read` scope.
-pub struct UsersRead(pub Principal);
-
-/// Read access to groups and membership: an authenticated user (handlers
-/// narrow non-admins to groups they belong to), or a service client holding
-/// the `groups:read` scope.
-pub struct GroupsRead(pub Principal);
 
 const COOKIE_NAME: &str = "up_token";
 
@@ -50,20 +44,32 @@ fn extract_token(parts: &Parts) -> Option<String> {
     None
 }
 
-/// Resolve the bearer token to a [`Principal`], backend-agnostically. An
-/// invalid or expired token maps to 401; a backend error maps to 500.
-async fn resolve_principal(state: &Arc<AppState>, token: &str) -> Result<Principal, ApiError> {
+/// `action` が許可されていなければ 403 を返す。判定は core のポリシーに一任する。
+pub async fn require(state: &AppState, access: &Access, action: Action) -> Result<(), ApiError> {
+    if state.db.authorize(access, action).await? {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+pub(crate) fn forbidden() -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, "Insufficient permissions")
+}
+
+/// Resolve the request's token to an [`Access`]. A missing, invalid or expired
+/// token maps to 401; a backend error maps to 500.
+async fn resolve_access(parts: &Parts, state: &AppState) -> Result<Access, ApiError> {
+    let token = extract_token(parts).ok_or_else(|| ApiError::unauthorized("missing token"))?;
     state
         .db
-        .resolve_principal(token)
-        .await
-        .map_err(ApiError::from)?
+        .resolve_access(&token)
+        .await?
         .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))
 }
 
-/// Resolve the bearer token to the backing [`User`], rejecting service tokens.
-async fn resolve_user(state: &Arc<AppState>, token: &str) -> Result<User, ApiError> {
-    match resolve_principal(state, token).await? {
+fn into_user(access: Access) -> Result<User, ApiError> {
+    match access.principal {
         Principal::User(user) => Ok(user),
         Principal::Service { .. } => Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -72,29 +78,15 @@ async fn resolve_user(state: &Arc<AppState>, token: &str) -> Result<User, ApiErr
     }
 }
 
-/// Resolve the caller and require `scope` if it is a service client. Users are
-/// always allowed read access.
-async fn authorize_scope(
-    parts: &mut Parts,
-    state: &Arc<AppState>,
-    scope: &str,
-) -> Result<Principal, ApiError> {
-    let token = extract_token(parts)
-        .ok_or_else(|| ApiError::unauthorized("missing token"))
-        .map_err(|e| e.with_bearer())?;
-    let principal = resolve_principal(state, &token).await?;
-    match &principal {
-        Principal::User(_) => Ok(principal),
-        Principal::Service { scopes, .. } => {
-            if scopes.iter().any(|s| s == scope) {
-                Ok(principal)
-            } else {
-                Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    format!("missing required scope: {scope}"),
-                ))
-            }
-        }
+#[async_trait]
+impl FromRequestParts<Arc<AppState>> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Caller(resolve_access(parts, state).await?))
     }
 }
 
@@ -106,11 +98,7 @@ impl FromRequestParts<Arc<AppState>> for AuthUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_token(parts)
-            .ok_or_else(|| ApiError::unauthorized("missing token"))
-            .map_err(|e| e.with_bearer())?;
-        let user = resolve_user(state, &token).await?;
-        Ok(AuthUser(user))
+        Ok(AuthUser(into_user(resolve_access(parts, state).await?)?))
     }
 }
 
@@ -122,50 +110,8 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
         parts: &mut Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_token(parts)
-            .ok_or_else(|| ApiError::unauthorized("missing token"))
-            .map_err(|e| e.with_bearer())?;
-        let user = resolve_user(state, &token).await?;
-        let is_admin = state
-            .db
-            .users()
-            .is_admin(user.id, None)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        if !is_admin {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "Admin privileges required",
-            ));
-        }
-        Ok(AdminUser(user))
-    }
-}
-
-#[async_trait]
-impl FromRequestParts<Arc<AppState>> for UsersRead {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> Result<Self, Self::Rejection> {
-        Ok(UsersRead(
-            authorize_scope(parts, state, SCOPE_USERS_READ).await?,
-        ))
-    }
-}
-
-#[async_trait]
-impl FromRequestParts<Arc<AppState>> for GroupsRead {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> Result<Self, Self::Rejection> {
-        Ok(GroupsRead(
-            authorize_scope(parts, state, SCOPE_GROUPS_READ).await?,
-        ))
+        let access = resolve_access(parts, state).await?;
+        require(state, &access, Action::Administer).await?;
+        Ok(AdminUser(into_user(access)?))
     }
 }

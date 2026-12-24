@@ -9,6 +9,7 @@ use sqlx::{Row, SqlitePool};
 use crate::error::{Error, Result};
 use crate::group::GroupManager;
 use crate::password::PasswordPolicy;
+use crate::policy::active_admin_exists;
 use crate::relay::RelayBackend;
 use crate::service_client::ServiceClientManager;
 use crate::token::TokenManager;
@@ -287,11 +288,18 @@ impl Database {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    // トークンの期限内でも、クライアントが削除・無効化・失効
+                    // していれば拒否する。
+                    let client = self.service_clients().get_by_client_id(&client_id).await?;
+                    let Some(client) = client.filter(|c| c.is_usable()) else {
+                        return Ok(None);
+                    };
                     let scopes = claims
                         .get("scope")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .split_whitespace()
+                        .filter(|s| client.scopes.iter().any(|c| c == s))
                         .map(str::to_string)
                         .collect();
                     return Ok(Some(Principal::Service { client_id, scopes }));
@@ -344,7 +352,7 @@ impl Database {
 
     /// Ensure an admin user exists (local backend only).
     ///
-    /// If any admin already exists, this is a no-op returning `Ok(None)`.
+    /// If any active admin already exists, this is a no-op returning `Ok(None)`.
     /// Otherwise the named user is created if missing, then promoted to admin,
     /// and returned as `Ok(Some(user))`. For relay backends this always returns
     /// `Ok(None)`: the central server owns admin provisioning, so a client must
@@ -360,19 +368,19 @@ impl Database {
             Backend::Relay(_) => return Ok(None),
         };
 
-        let admin_exists: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM user_groups ug \
-             JOIN groups g ON ug.group_id = g.id \
-             WHERE g.is_admin = 1 LIMIT 1",
-        )
-        .fetch_optional(&local.pool)
-        .await?;
-        if admin_exists.is_some() {
+        let mut conn = local.pool.acquire().await?;
+        if active_admin_exists(&mut conn).await? {
             return Ok(None);
         }
+        drop(conn);
 
         let users = self.users();
         let user = match users.get_by_username(username, None).await? {
+            Some(u) if !u.is_active => {
+                return Err(Error::InvalidArgument(format!(
+                    "user '{username}' is inactive and cannot be made an administrator"
+                )))
+            }
             Some(u) => u,
             None => users.create(username, password, display_name, None).await?,
         };

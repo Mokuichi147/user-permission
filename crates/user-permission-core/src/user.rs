@@ -10,6 +10,7 @@ use crate::database::Backend;
 use crate::error::{Error, Result};
 use crate::group::{Group, GroupManager};
 use crate::password::{hash, verify};
+use crate::policy::AdminGuardedTx;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -233,7 +234,6 @@ impl UserManager {
                     local.password_policy.validate(p)?;
                 }
                 local.verify_if_present(token)?;
-                let pool = &local.pool;
                 let mut fields: Vec<&str> = Vec::new();
                 let mut params: Vec<Value> = Vec::new();
 
@@ -272,7 +272,11 @@ impl UserManager {
                     };
                 }
                 q = q.bind(user_id.to_string());
-                q.execute(pool).await.map_err(map_unique_error)?;
+                let mut guarded = AdminGuardedTx::begin(&local.pool).await?;
+                q.execute(&mut *guarded.tx)
+                    .await
+                    .map_err(map_unique_error)?;
+                guarded.commit().await?;
                 self.get_by_id(user_id, token).await
             }
             Backend::Relay(relay) => {
@@ -306,10 +310,12 @@ impl UserManager {
         match &*self.backend {
             Backend::Local(local) => {
                 local.verify_if_present(token)?;
+                let mut guarded = AdminGuardedTx::begin(&local.pool).await?;
                 let res = sqlx::query("DELETE FROM users WHERE id = ?")
                     .bind(user_id.to_string())
-                    .execute(&local.pool)
+                    .execute(&mut *guarded.tx)
                     .await?;
+                guarded.commit().await?;
                 Ok(res.rows_affected() > 0)
             }
             Backend::Relay(relay) => {
@@ -385,7 +391,8 @@ impl UserManager {
         }
     }
 
-    /// Promote or demote a user by joining/leaving an admin group.
+    /// Promote or demote a user by joining/leaving an admin group. Demoting the
+    /// last active admin fails with [`Error::LastAdmin`].
     pub async fn set_admin(
         &self,
         user_id: Uuid,
@@ -397,21 +404,21 @@ impl UserManager {
             Backend::Relay(_) => return self.set_admin_relay(user_id, is_admin, token).await,
         };
         local.verify_if_present(token)?;
-        let pool = &local.pool;
-        let mut tx = pool.begin().await?;
+        let mut guarded = AdminGuardedTx::begin(&local.pool).await?;
+        let tx = &mut guarded.tx;
 
         if is_admin {
             let group_id: Option<(i64,)> =
                 sqlx::query_as("SELECT id FROM groups WHERE name = ? AND is_admin = 1")
                     .bind("admin")
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut **tx)
                     .await?;
             let group_id = if let Some((id,)) = group_id {
                 id
             } else {
                 let row: Option<(i64,)> =
                     sqlx::query_as("SELECT id FROM groups WHERE is_admin = 1 ORDER BY id LIMIT 1")
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut **tx)
                         .await?;
                 if let Some((id,)) = row {
                     id
@@ -421,7 +428,7 @@ impl UserManager {
                     )
                     .bind("admin")
                     .bind("UserPermission 管理者")
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?;
                     id
                 }
@@ -429,7 +436,7 @@ impl UserManager {
             sqlx::query("INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)")
                 .bind(user_id.to_string())
                 .bind(group_id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
         } else {
             sqlx::query(
@@ -438,11 +445,11 @@ impl UserManager {
                    AND group_id IN (SELECT id FROM groups WHERE is_admin = 1)",
             )
             .bind(user_id.to_string())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
 
-        tx.commit().await?;
+        guarded.commit().await?;
         Ok(true)
     }
 

@@ -13,12 +13,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use serde::Deserialize;
-use user_permission_core::{Group, GroupUpdate, User, UserUpdate};
+use user_permission_core::{
+    Access, Action, Error, Group, GroupUpdate, Principal, User, UserUpdate,
+};
 use uuid::Uuid;
 
 use crate::state::AppState;
 
 const COOKIE_NAME: &str = "up_token";
+const LAST_ADMIN_MESSAGE: &str = "有効な管理者がいなくなるため、この操作はできません";
 const HX_REQUEST: HeaderName = HeaderName::from_static("hx-request");
 const HX_REDIRECT: HeaderName = HeaderName::from_static("hx-redirect");
 
@@ -226,9 +229,9 @@ fn delete_cookie_value(secure: bool) -> String {
 }
 
 /// パスワード起因のエラーを WebUI 向けの日本語メッセージにする。
-fn password_error_message(err: &user_permission_core::Error) -> &'static str {
+fn password_error_message(err: &Error) -> &'static str {
     match err {
-        user_permission_core::Error::WeakPassword(_) => {
+        Error::WeakPassword(_) => {
             "パスワードは8文字以上で、推測されやすいものは使えません"
         }
         _ => "更新に失敗しました",
@@ -270,17 +273,39 @@ fn redirect_to_login(prefix: &str, htmx: bool) -> Response {
     }
 }
 
-async fn current_user(state: &Arc<AppState>, headers: &HeaderMap) -> Option<UserView> {
+/// ログイン中のユーザー。`access` は認可判定に、`user` は表示に使う。
+struct Session {
+    access: Access,
+    user: UserView,
+}
+
+async fn current_user(state: &AppState, headers: &HeaderMap) -> Option<Session> {
     let token = cookie_token(headers)?;
-    let user = match state.db.resolve_principal(&token).await.ok()?? {
-        user_permission_core::Principal::User(user) => user,
-        user_permission_core::Principal::Service { .. } => return None,
-    };
-    if !user.is_active {
+    let access = state.db.resolve_access(&token).await.ok()??;
+    let Principal::User(user) = &access.principal else {
         return None;
+    };
+    let user = UserView::from_user(user.clone(), access.is_admin);
+    Some(Session { access, user })
+}
+
+/// `action` が許可されていれば `None`、いなければそのまま返せるエラー応答を返す。
+async fn denied(state: &AppState, session: &Session, action: Action) -> Option<Response> {
+    match state.db.authorize(&session.access, action).await {
+        Ok(true) => None,
+        Ok(false) => {
+            Some((StatusCode::FORBIDDEN, "この操作を行う権限がありません").into_response())
+        }
+        Err(_) => Some(server_error_response()),
     }
-    let is_admin = state.db.users().is_admin(user.id, None).await.ok()?;
-    Some(UserView::from_user(user, is_admin))
+}
+
+/// 変更系の操作が失敗したときの応答。`fallback` は想定外のエラーの文言。
+fn mutation_error(err: &Error, fallback: &'static str) -> Response {
+    match err {
+        Error::LastAdmin => (StatusCode::CONFLICT, LAST_ADMIN_MESSAGE).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, fallback).into_response(),
+    }
 }
 
 fn prefix(state: &AppState) -> &str {
@@ -421,8 +446,8 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     // Server-side revocation: bump the user's token_version so the cookie's
     // JWT (and any other outstanding token of theirs) stops verifying, instead
     // of merely deleting the cookie client-side.
-    if let Some(user) = current_user(&state, &headers).await {
-        let _ = state.db.users().revoke_tokens(user.id, None).await;
+    if let Some(session) = current_user(&state, &headers).await {
+        let _ = state.db.users().revoke_tokens(session.user.id, None).await;
     }
     let cookie = delete_cookie_value(state.config.cookie_secure);
     (
@@ -472,7 +497,7 @@ async fn register_submit(
     {
         let msg = if err.is_unique_violation() {
             "そのユーザー名は既に使われています"
-        } else if matches!(err, user_permission_core::Error::WeakPassword(_)) {
+        } else if matches!(err, Error::WeakPassword(_)) {
             "パスワードは8文字以上で、推測されやすいものは使えません"
         } else {
             "登録に失敗しました"
@@ -514,7 +539,7 @@ async fn register_submit(
 
 async fn index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     let users = match state.db.users().list_all(None).await {
@@ -525,14 +550,14 @@ async fn index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         Ok(v) => v,
         Err(_) => return server_error_response(),
     };
-    let my_groups = match state.db.groups().get_user_groups(user.id, None).await {
+    let my_groups = match state.db.groups().get_user_groups(session.user.id, None).await {
         Ok(v) => v,
         Err(_) => return server_error_response(),
     };
     render(IndexTemplate {
         prefix: &prefix,
-        user: Some(&user),
-        is_admin: user.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         user_count: users.len(),
         group_count: groups.len(),
         my_groups: &my_groups,
@@ -549,17 +574,17 @@ fn server_error_response() -> Response {
 
 async fn me_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    let my_groups = match state.db.groups().get_user_groups(user.id, None).await {
+    let my_groups = match state.db.groups().get_user_groups(session.user.id, None).await {
         Ok(v) => v,
         Err(_) => return server_error_response(),
     };
     render(MeTemplate {
         prefix: &prefix,
-        user: Some(&user),
-        is_admin: user.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         my_groups: &my_groups,
         profile_success: false,
         profile_error: None,
@@ -581,14 +606,14 @@ async fn me_update(
     Form(form): Form<MeUpdateForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     let update = state
         .db
         .users()
         .update(
-            user.id,
+            session.user.id,
             UserUpdate {
                 username: Some(form.username),
                 display_name: Some(form.display_name),
@@ -600,16 +625,16 @@ async fn me_update(
     let my_groups = state
         .db
         .groups()
-        .get_user_groups(user.id, None)
+        .get_user_groups(session.user.id, None)
         .await
         .unwrap_or_default();
     match update {
         Ok(Some(updated)) => {
-            let updated_view = UserView::from_user(updated, user.is_admin);
+            let updated_view = UserView::from_user(updated, session.user.is_admin);
             render(MeTemplate {
                 prefix: &prefix,
                 user: Some(&updated_view),
-                is_admin: user.is_admin,
+                is_admin: session.user.is_admin,
                 my_groups: &my_groups,
                 profile_success: true,
                 profile_error: None,
@@ -619,8 +644,8 @@ async fn me_update(
         }
         Err(err) if err.is_unique_violation() => render(MeTemplate {
             prefix: &prefix,
-            user: Some(&user),
-            is_admin: user.is_admin,
+            user: Some(&session.user),
+            is_admin: session.user.is_admin,
             my_groups: &my_groups,
             profile_success: false,
             profile_error: Some("そのユーザー名は既に使われています"),
@@ -629,8 +654,8 @@ async fn me_update(
         }),
         _ => render(MeTemplate {
             prefix: &prefix,
-            user: Some(&user),
-            is_admin: user.is_admin,
+            user: Some(&session.user),
+            is_admin: session.user.is_admin,
             my_groups: &my_groups,
             profile_success: false,
             profile_error: Some("更新に失敗しました"),
@@ -652,19 +677,19 @@ async fn me_password(
     Form(form): Form<MePasswordForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     let my_groups = state
         .db
         .groups()
-        .get_user_groups(user.id, None)
+        .get_user_groups(session.user.id, None)
         .await
         .unwrap_or_default();
     let one_hour = std::time::Duration::from_secs(3600);
     match state
         .db
-        .login(&user.username, &form.current_password, one_hour)
+        .login(&session.user.username, &form.current_password, one_hour)
         .await
     {
         Ok(Some(_)) => {
@@ -672,7 +697,7 @@ async fn me_password(
                 .db
                 .users()
                 .update(
-                    user.id,
+                    session.user.id,
                     UserUpdate {
                         password: Some(form.new_password),
                         ..Default::default()
@@ -686,8 +711,8 @@ async fn me_password(
             };
             render(MeTemplate {
                 prefix: &prefix,
-                user: Some(&user),
-                is_admin: user.is_admin,
+                user: Some(&session.user),
+                is_admin: session.user.is_admin,
                 my_groups: &my_groups,
                 profile_success: false,
                 profile_error: None,
@@ -697,8 +722,8 @@ async fn me_password(
         }
         _ => render(MeTemplate {
             prefix: &prefix,
-            user: Some(&user),
-            is_admin: user.is_admin,
+            user: Some(&session.user),
+            is_admin: session.user.is_admin,
             my_groups: &my_groups,
             profile_success: false,
             profile_error: None,
@@ -719,12 +744,12 @@ async fn build_user_view(state: &Arc<AppState>, u: User) -> UserView {
 
 async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     // ユーザー一覧はディレクトリ全体の開示になるため管理者専用。
     // 一般ユーザーは自分のプロフィールへ誘導する。
-    if !user.is_admin {
+    if denied(&state, &session, Action::ReadUsers).await.is_some() {
         return redirect_to(&format!("{prefix}/me"));
     }
     let raw = match state.db.users().list_all(None).await {
@@ -737,10 +762,10 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
     render(UsersTemplate {
         prefix: &prefix,
-        user: Some(&user),
-        is_admin: user.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         users: &views,
-        current_user_id: user.id,
+        current_user_id: session.user.id,
     })
 }
 
@@ -758,9 +783,12 @@ async fn users_create(
     Form(form): Form<UserCreateForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
+    }
     match state
         .db
         .users()
@@ -773,8 +801,8 @@ async fn users_create(
                 UserRowTemplate {
                     prefix: &prefix,
                     u: &view,
-                    current_user_id: current.id,
-                    is_admin: current.is_admin,
+                    current_user_id: session.user.id,
+                    is_admin: session.user.is_admin,
                 },
                 StatusCode::CREATED,
             )
@@ -792,15 +820,15 @@ async fn users_delete(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if current.id != user_id && !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::WriteUser(user_id)).await {
+        return resp;
     }
     match state.db.users().delete(user_id, None).await {
         Ok(true) => {
-            if current.id == user_id {
+            if session.user.id == user_id {
                 let target = format!("{prefix}/login");
                 let cookie = delete_cookie_value(state.config.cookie_secure);
                 (
@@ -821,7 +849,7 @@ async fn users_delete(
             }
         }
         Ok(false) => (StatusCode::NOT_FOUND, "ユーザーが見つかりません").into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "削除に失敗しました").into_response(),
+        Err(err) => mutation_error(&err, "削除に失敗しました"),
     }
 }
 
@@ -831,11 +859,11 @@ async fn users_toggle_active(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if current.id != user_id && !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::WriteUser(user_id)).await {
+        return resp;
     }
     let target = match state.db.users().get_by_id(user_id, None).await {
         Ok(Some(u)) => u,
@@ -856,14 +884,15 @@ async fn users_toggle_active(
         .await
     {
         Ok(Some(u)) => u,
-        _ => return (StatusCode::NOT_FOUND, "ユーザーが見つかりません").into_response(),
+        Ok(None) => return (StatusCode::NOT_FOUND, "ユーザーが見つかりません").into_response(),
+        Err(err) => return mutation_error(&err, "更新に失敗しました"),
     };
     let view = build_user_view(&state, updated).await;
     render(UserRowTemplate {
         prefix: &prefix,
         u: &view,
-        current_user_id: current.id,
-        is_admin: current.is_admin,
+        current_user_id: session.user.id,
+        is_admin: session.user.is_admin,
     })
 }
 
@@ -873,13 +902,13 @@ async fn users_toggle_admin(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
     }
-    if current.id == user_id {
+    if session.user.id == user_id {
         return (
             StatusCode::BAD_REQUEST,
             "自分自身の管理者状態は変更できません",
@@ -897,17 +926,20 @@ async fn users_toggle_admin(
         .is_admin(user_id, None)
         .await
         .unwrap_or(false);
-    let _ = state
+    if let Err(err) = state
         .db
         .users()
         .set_admin(user_id, !currently_admin, None)
-        .await;
+        .await
+    {
+        return mutation_error(&err, "更新に失敗しました");
+    }
     let view = build_user_view(&state, target).await;
     render(UserRowTemplate {
         prefix: &prefix,
         u: &view,
-        current_user_id: current.id,
-        is_admin: current.is_admin,
+        current_user_id: session.user.id,
+        is_admin: session.user.is_admin,
     })
 }
 
@@ -917,14 +949,14 @@ async fn users_edit_page(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if current.id == user_id {
+    if session.user.id == user_id {
         return redirect_to(&format!("{prefix}/me"));
     }
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::WriteUser(user_id)).await {
+        return resp;
     }
     let target = match state.db.users().get_by_id(user_id, None).await {
         Ok(Some(u)) => u,
@@ -940,8 +972,8 @@ async fn users_edit_page(
         .unwrap_or_default();
     render(UserEditTemplate {
         prefix: &prefix,
-        user: Some(&current),
-        is_admin: current.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         target: &target_view,
         target_is_admin: target_view.is_admin,
         target_groups: &target_groups,
@@ -968,14 +1000,14 @@ async fn users_edit_submit(
     Form(form): Form<UserEditForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if current.id == user_id {
+    if session.user.id == user_id {
         return redirect_to(&format!("{prefix}/me"));
     }
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::WriteUser(user_id)).await {
+        return resp;
     }
     let target = match state.db.users().get_by_id(user_id, None).await {
         Ok(Some(u)) => u,
@@ -1014,8 +1046,8 @@ async fn users_edit_submit(
             let view = UserView::from_user(updated, target_is_admin);
             render(UserEditTemplate {
                 prefix: &prefix,
-                user: Some(&current),
-                is_admin: current.is_admin,
+                user: Some(&session.user),
+                is_admin: session.user.is_admin,
                 target: &view,
                 target_is_admin,
                 target_groups: &target_groups,
@@ -1025,32 +1057,22 @@ async fn users_edit_submit(
                 password_error: None,
             })
         }
-        Err(err) if err.is_unique_violation() => {
+        other => {
+            let message = match other {
+                Err(err) if err.is_unique_violation() => "そのユーザー名は既に使われています",
+                Err(Error::LastAdmin) => LAST_ADMIN_MESSAGE,
+                _ => "更新に失敗しました",
+            };
             let view = UserView::from_user(target, target_is_admin);
             render(UserEditTemplate {
                 prefix: &prefix,
-                user: Some(&current),
-                is_admin: current.is_admin,
+                user: Some(&session.user),
+                is_admin: session.user.is_admin,
                 target: &view,
                 target_is_admin,
                 target_groups: &target_groups,
                 profile_success: false,
-                profile_error: Some("そのユーザー名は既に使われています"),
-                password_success: false,
-                password_error: None,
-            })
-        }
-        _ => {
-            let view = UserView::from_user(target, target_is_admin);
-            render(UserEditTemplate {
-                prefix: &prefix,
-                user: Some(&current),
-                is_admin: current.is_admin,
-                target: &view,
-                target_is_admin,
-                target_groups: &target_groups,
-                profile_success: false,
-                profile_error: Some("更新に失敗しました"),
+                profile_error: Some(message),
                 password_success: false,
                 password_error: None,
             })
@@ -1070,14 +1092,14 @@ async fn users_reset_password(
     Form(form): Form<UserResetPasswordForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if current.id == user_id {
+    if session.user.id == user_id {
         return redirect_to(&format!("{prefix}/me"));
     }
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::WriteUser(user_id)).await {
+        return resp;
     }
     let target = match state.db.users().get_by_id(user_id, None).await {
         Ok(Some(u)) => u,
@@ -1115,8 +1137,8 @@ async fn users_reset_password(
     let view = UserView::from_user(target, target_is_admin);
     render(UserEditTemplate {
         prefix: &prefix,
-        user: Some(&current),
-        is_admin: current.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         target: &view,
         target_is_admin,
         target_groups: &target_groups,
@@ -1133,25 +1155,25 @@ async fn users_reset_password(
 
 async fn groups_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     // 管理者は全グループ、一般ユーザーは所属グループのみ表示する。
-    let groups = if user.is_admin {
+    let groups = if denied(&state, &session, Action::ReadGroups).await.is_none() {
         match state.db.groups().list_all(None).await {
             Ok(v) => v,
             Err(_) => return server_error_response(),
         }
     } else {
-        match state.db.groups().get_user_groups(user.id, None).await {
+        match state.db.groups().get_user_groups(session.user.id, None).await {
             Ok(v) => v,
             Err(_) => return server_error_response(),
         }
     };
     render(GroupsTemplate {
         prefix: &prefix,
-        user: Some(&user),
-        is_admin: user.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         groups: &groups,
     })
 }
@@ -1171,11 +1193,11 @@ async fn groups_create(
     Form(form): Form<GroupCreateForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
     }
     match state
         .db
@@ -1187,7 +1209,7 @@ async fn groups_create(
             GroupRowTemplate {
                 prefix: &prefix,
                 g: &group,
-                is_admin: current.is_admin,
+                is_admin: session.user.is_admin,
             },
             StatusCode::CREATED,
         ),
@@ -1204,23 +1226,12 @@ async fn group_detail(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     // 一般ユーザーは自分が所属するグループの詳細のみ閲覧できる。
-    if !user.is_admin {
-        let is_member = state
-            .db
-            .groups()
-            .get_user_groups(user.id, None)
-            .await
-            .unwrap_or_default()
-            .iter()
-            .any(|g| g.id == group_id);
-        if !is_member {
-            return (StatusCode::FORBIDDEN, "このグループを閲覧する権限がありません")
-                .into_response();
-        }
+    if let Some(resp) = denied(&state, &session, Action::ReadGroup(group_id)).await {
+        return resp;
     }
     let group = match state.db.groups().get_by_id(group_id, None).await {
         Ok(Some(g)) => g,
@@ -1233,7 +1244,7 @@ async fn group_detail(
         .get_members(group_id, None)
         .await
         .unwrap_or_default();
-    let non_members = if user.is_admin {
+    let non_members = if session.user.is_admin {
         let member_ids: std::collections::HashSet<Uuid> = members.iter().map(|u| u.id).collect();
         state
             .db
@@ -1249,8 +1260,8 @@ async fn group_detail(
     };
     render(GroupDetailTemplate {
         prefix: &prefix,
-        user: Some(&user),
-        is_admin: user.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         group: &group,
         members: &members,
         non_members: &non_members,
@@ -1275,11 +1286,11 @@ async fn group_update(
     Form(form): Form<GroupUpdateForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(user) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if !user.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
     }
     let existing = match state.db.groups().get_by_id(group_id, None).await {
         Ok(Some(g)) => g,
@@ -1304,6 +1315,7 @@ async fn group_update(
         Err(err) if err.is_unique_violation() => {
             (existing, Some("そのグループ名は既に使われています"))
         }
+        Err(Error::LastAdmin) => (existing, Some(LAST_ADMIN_MESSAGE)),
         _ => (existing, Some("更新に失敗しました")),
     };
     let members = state
@@ -1324,8 +1336,8 @@ async fn group_update(
         .collect::<Vec<_>>();
     render(GroupDetailTemplate {
         prefix: &prefix,
-        user: Some(&user),
-        is_admin: user.is_admin,
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
         group: &group_to_show,
         members: &members,
         non_members: &non_members,
@@ -1340,16 +1352,16 @@ async fn group_delete(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
     }
     match state.db.groups().delete(group_id, None).await {
         Ok(true) => (StatusCode::OK, "").into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "グループが見つかりません").into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "削除に失敗しました").into_response(),
+        Err(err) => mutation_error(&err, "削除に失敗しました"),
     }
 }
 
@@ -1365,11 +1377,11 @@ async fn group_add_member(
     Form(form): Form<AddMemberForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
     }
     let group = match state.db.groups().get_by_id(group_id, None).await {
         Ok(Some(g)) => g,
@@ -1390,7 +1402,7 @@ async fn group_add_member(
                 prefix: &prefix,
                 u: &target,
                 group: &group,
-                is_admin: current.is_admin,
+                is_admin: session.user.is_admin,
             },
             StatusCode::CREATED,
         ),
@@ -1405,16 +1417,16 @@ async fn group_remove_member(
     headers: HeaderMap,
 ) -> Response {
     let prefix = prefix(&state).to_string();
-    let Some(current) = current_user(&state, &headers).await else {
+    let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if !current.is_admin {
-        return (StatusCode::FORBIDDEN, "管理者権限が必要です").into_response();
+    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+        return resp;
     }
     match state.db.groups().remove_user(group_id, user_id, None).await {
         Ok(true) => (StatusCode::OK, "").into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "メンバーが見つかりません").into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "削除に失敗しました").into_response(),
+        Err(err) => mutation_error(&err, "削除に失敗しました"),
     }
 }
 
