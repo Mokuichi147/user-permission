@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use user_permission_core::{
-    Database, Error, GroupUpdate, PasswordPolicy, Principal, UserUpdate, SCOPE_USERS_READ,
+    Database, Error, GroupRole, GroupUpdate, PasswordPolicy, Principal, UserUpdate, PERM_ADMIN,
+    SCOPE_USERS_READ,
 };
 
 async fn open_test_db() -> (Database, tempfile::TempDir) {
@@ -439,7 +440,7 @@ async fn legacy_db_missing_is_admin_column() {
     .unwrap();
     conn.close().await;
 
-    // Now open with the new version: the ALTER should add is_admin.
+    // Now open with the new version.
     let secret = dir.path().join("secret.key");
     let db = Database::open_local(&db_path, Some(&secret)).await.unwrap();
     let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
@@ -738,4 +739,69 @@ async fn concurrent_demotions_leave_one_admin() {
         users_b.set_admin(bob.id, false, None),
     );
     assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(), 1);
+}
+
+#[tokio::test]
+async fn is_admin_column_is_migrated_to_admin_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v05.db");
+    // v0.5 のスキーマ。
+    let conn = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    let (alice, bob) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    for sql in [
+        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE, \
+         password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', \
+         is_active INTEGER NOT NULL DEFAULT 1, token_version INTEGER NOT NULL DEFAULT 0, \
+         created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+         updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+            .to_string(),
+        "CREATE TABLE groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, \
+         description TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0, \
+         created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+         updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+            .to_string(),
+        "CREATE TABLE user_groups (user_id TEXT NOT NULL, group_id INTEGER NOT NULL, \
+         joined_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_id, group_id), \
+         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE, \
+         FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE)"
+            .to_string(),
+        format!(
+            "INSERT INTO users (id, username, password_hash) \
+             VALUES ('{alice}', 'alice', 'h'), ('{bob}', 'bob', 'h')"
+        ),
+        "INSERT INTO groups (name, is_admin) VALUES ('root', 1), ('editors', 0)".to_string(),
+        format!("INSERT INTO user_groups (user_id, group_id) VALUES ('{alice}', 1), ('{bob}', 2)"),
+    ] {
+        sqlx::query(&sql).execute(&conn).await.unwrap();
+    }
+    conn.close().await;
+
+    for _ in 0..2 {
+        // 2 回目は移行済みの DB を開き直しても結果が変わらないことの確認。
+        let db = Database::open_local(&db_path, None::<&str>).await.unwrap();
+        assert!(db.users().is_admin(alice, None).await.unwrap());
+        assert!(!db.users().is_admin(bob, None).await.unwrap());
+        assert_eq!(db.groups().permissions(1, None).await.unwrap(), [PERM_ADMIN]);
+        assert!(db.groups().permissions(2, None).await.unwrap().is_empty());
+        assert_eq!(db.groups().role_of(2, bob, None).await.unwrap(), Some(GroupRole::Member));
+        db.close().await.unwrap();
+    }
+    assert!(dir.path().join("v05.db.pre-permissions.bak").exists());
+}
+
+#[tokio::test]
+async fn revoking_admin_permission_respects_the_last_admin() {
+    let (db, _dir) = open_test_db().await;
+    db.users().create("alice", "pw-123456", "", None).await.unwrap();
+    let admin_group = db.groups().list_admin_groups(None).await.unwrap().remove(0);
+    assert!(matches!(
+        db.groups().revoke(admin_group.id, PERM_ADMIN, None).await,
+        Err(Error::LastAdmin)
+    ));
+    assert!(matches!(
+        db.groups().grant(admin_group.id, "no-such-permission", None).await,
+        Err(Error::InvalidArgument(_))
+    ));
 }

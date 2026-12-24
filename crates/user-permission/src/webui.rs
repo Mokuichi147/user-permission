@@ -285,7 +285,7 @@ async fn current_user(state: &AppState, headers: &HeaderMap) -> Option<Session> 
     let Principal::User(user) = &access.principal else {
         return None;
     };
-    let user = UserView::from_user(user.clone(), access.is_admin);
+    let user = UserView::from_user(user.clone(), access.is_admin());
     Some(Session { access, user })
 }
 
@@ -786,7 +786,7 @@ async fn users_create(
     let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+    if let Some(resp) = denied(&state, &session, Action::CreateUser).await {
         return resp;
     }
     match state
@@ -1196,8 +1196,13 @@ async fn groups_create(
     let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+    if let Some(resp) = denied(&state, &session, Action::CreateGroup).await {
         return resp;
+    }
+    if form.is_admin.is_some() {
+        if let Some(resp) = denied(&state, &session, Action::Administer).await {
+            return resp;
+        }
     }
     match state
         .db
@@ -1289,7 +1294,7 @@ async fn group_update(
     let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+    if let Some(resp) = denied(&state, &session, Action::WriteGroup(group_id)).await {
         return resp;
     }
     let existing = match state.db.groups().get_by_id(group_id, None).await {
@@ -1297,6 +1302,11 @@ async fn group_update(
         Ok(None) => return (StatusCode::NOT_FOUND, "グループが見つかりません").into_response(),
         Err(_) => return server_error_response(),
     };
+    if form.is_admin.is_some() != existing.is_admin {
+        if let Some(resp) = denied(&state, &session, Action::Administer).await {
+            return resp;
+        }
+    }
     let update = state
         .db
         .groups()
@@ -1355,7 +1365,7 @@ async fn group_delete(
     let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+    if let Some(resp) = denied(&state, &session, Action::WriteGroup(group_id)).await {
         return resp;
     }
     match state.db.groups().delete(group_id, None).await {
@@ -1380,7 +1390,7 @@ async fn group_add_member(
     let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+    if let Some(resp) = denied(&state, &session, Action::ManageMembers(group_id)).await {
         return resp;
     }
     let group = match state.db.groups().get_by_id(group_id, None).await {
@@ -1420,7 +1430,7 @@ async fn group_remove_member(
     let Some(session) = current_user(&state, &headers).await else {
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
-    if let Some(resp) = denied(&state, &session, Action::Administer).await {
+    if let Some(resp) = denied(&state, &session, Action::ManageMembers(group_id)).await {
         return resp;
     }
     match state.db.groups().remove_user(group_id, user_id, None).await {

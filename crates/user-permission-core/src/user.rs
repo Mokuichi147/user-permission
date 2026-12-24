@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
 use crate::database::Backend;
 use crate::error::{Error, Result};
-use crate::group::{Group, GroupManager};
+use crate::group::{insert_grant, Group, GroupManager};
 use crate::password::{hash, verify};
+use crate::permission::{PermissionSet, PERM_ADMIN};
 use crate::policy::AdminGuardedTx;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,20 +111,10 @@ impl UserManager {
                             .fetch_optional(&mut *tx)
                             .await?;
                     let admin_group_id = if let Some((id,)) = existing {
-                        sqlx::query("UPDATE groups SET is_admin = 1 WHERE id = ?")
-                            .bind(id)
-                            .execute(&mut *tx)
-                            .await?;
+                        insert_grant(&mut tx, id, PERM_ADMIN).await?;
                         id
                     } else {
-                        let (id,): (i64,) = sqlx::query_as(
-                            "INSERT INTO groups (name, description, is_admin) VALUES (?, ?, 1) RETURNING id",
-                        )
-                        .bind("admin")
-                        .bind("UserPermission 管理者")
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        id
+                        create_admin_group(&mut tx).await?
                     };
 
                     sqlx::query(
@@ -363,14 +354,45 @@ impl UserManager {
         }
     }
 
+    /// 所属グループを通じてユーザーが持つ権限を、含意を展開して返す。
+    /// ユーザーがいなければ空集合。
+    pub async fn permissions(&self, user_id: Uuid, token: Option<&str>) -> Result<PermissionSet> {
+        match &*self.backend {
+            Backend::Local(local) => {
+                local.verify_if_present(token)?;
+                let granted: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT gp.permission FROM group_permissions gp \
+                     JOIN user_groups ug ON ug.group_id = gp.group_id \
+                     WHERE ug.user_id = ?",
+                )
+                .bind(user_id.to_string())
+                .fetch_all(&local.pool)
+                .await?;
+                Ok(PermissionSet::from_granted(granted))
+            }
+            Backend::Relay(relay) => {
+                let bearer = relay.resolve_auth(token);
+                Ok(relay
+                    .request_json_opt(
+                        "GET",
+                        &format!("/users/{user_id}/permissions"),
+                        None,
+                        bearer.as_deref(),
+                    )
+                    .await?
+                    .unwrap_or_default())
+            }
+        }
+    }
+
     pub async fn is_admin(&self, user_id: Uuid, token: Option<&str>) -> Result<bool> {
         match &*self.backend {
             Backend::Local(local) => {
                 local.verify_if_present(token)?;
                 let row = sqlx::query(
                     "SELECT 1 AS one FROM user_groups ug \
-                     JOIN groups g ON ug.group_id = g.id \
-                     WHERE ug.user_id = ? AND g.is_admin = 1 \
+                     JOIN group_permissions gp ON gp.group_id = ug.group_id \
+                     WHERE ug.user_id = ? AND gp.permission = 'admin' \
                      LIMIT 1",
                 )
                 .bind(user_id.to_string())
@@ -408,30 +430,19 @@ impl UserManager {
         let tx = &mut guarded.tx;
 
         if is_admin {
-            let group_id: Option<(i64,)> =
-                sqlx::query_as("SELECT id FROM groups WHERE name = ? AND is_admin = 1")
-                    .bind("admin")
-                    .fetch_optional(&mut **tx)
-                    .await?;
-            let group_id = if let Some((id,)) = group_id {
-                id
-            } else {
-                let row: Option<(i64,)> =
-                    sqlx::query_as("SELECT id FROM groups WHERE is_admin = 1 ORDER BY id LIMIT 1")
-                        .fetch_optional(&mut **tx)
-                        .await?;
-                if let Some((id,)) = row {
-                    id
-                } else {
-                    let (id,): (i64,) = sqlx::query_as(
-                        "INSERT INTO groups (name, description, is_admin) VALUES (?, ?, 1) RETURNING id",
-                    )
-                    .bind("admin")
-                    .bind("UserPermission 管理者")
-                    .fetch_one(&mut **tx)
-                    .await?;
-                    id
-                }
+            // `admin` という名前の管理者グループを優先し、なければ最初の管理者
+            // グループを使う。
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT g.id FROM groups g \
+                 JOIN group_permissions gp ON gp.group_id = g.id \
+                 WHERE gp.permission = 'admin' \
+                 ORDER BY g.name <> 'admin', g.id LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await?;
+            let group_id = match existing {
+                Some(id) => id,
+                None => create_admin_group(tx).await?,
             };
             sqlx::query("INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?, ?)")
                 .bind(user_id.to_string())
@@ -442,7 +453,8 @@ impl UserManager {
             sqlx::query(
                 "DELETE FROM user_groups \
                  WHERE user_id = ? \
-                   AND group_id IN (SELECT id FROM groups WHERE is_admin = 1)",
+                   AND group_id IN (SELECT group_id FROM group_permissions \
+                                    WHERE permission = 'admin')",
             )
             .bind(user_id.to_string())
             .execute(&mut **tx)
@@ -523,9 +535,9 @@ impl UserManager {
                 }
                 let user = User::from_row(&row)?;
                 let token_version: i64 = row.try_get("token_version")?;
-                let is_admin = self.is_admin(user.id, None).await?;
+                // 権限はトークンに含めない。発行後の付与・剥奪が反映されなくなる
+                // ため、検証側は常に DB の現在値を参照する。
                 let mut extra = Map::new();
-                extra.insert("is_admin".into(), Value::Bool(is_admin));
                 extra.insert("ver".into(), Value::Number(token_version.into()));
                 let token = token_manager.create_token(
                     user.id,
@@ -544,6 +556,17 @@ impl UserManager {
             },
         }
     }
+}
+
+async fn create_admin_group(conn: &mut SqliteConnection) -> Result<i64> {
+    let id: i64 =
+        sqlx::query_scalar("INSERT INTO groups (name, description) VALUES (?, ?) RETURNING id")
+            .bind("admin")
+            .bind("UserPermission 管理者")
+            .fetch_one(&mut *conn)
+            .await?;
+    insert_grant(conn, id, PERM_ADMIN).await?;
+    Ok(id)
 }
 
 /// Map a relay `409 Conflict` response onto [`Error::Conflict`] so a duplicate

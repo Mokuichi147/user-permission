@@ -2,10 +2,13 @@ use std::sync::Arc;
 
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use user_permission_core::{Action, GroupUpdate, Principal, User, UserUpdate};
+use user_permission_core::{
+    is_system_permission, Action, Group, GroupRole, GroupUpdate, PermissionSet, Principal, User,
+    UserUpdate, PERM_ADMIN,
+};
 use uuid::Uuid;
 
 use crate::auth::{forbidden, require, AdminUser, AuthUser, Caller};
@@ -61,6 +64,21 @@ impl UserResponse {
             updated_at: user.updated_at,
         }
     }
+}
+
+/// `GET /me`。`permissions` は含意を展開した、実際に使える権限の一覧。
+#[derive(Serialize)]
+pub struct MeResponse {
+    #[serde(flatten)]
+    pub user: UserResponse,
+    pub permissions: PermissionSet,
+}
+
+#[derive(Serialize)]
+pub struct MemberResponse {
+    #[serde(flatten)]
+    pub user: UserResponse,
+    pub role: GroupRole,
 }
 
 #[derive(Serialize)]
@@ -133,8 +151,21 @@ pub struct GroupPatch {
 
 #[derive(Deserialize)]
 pub struct GroupMember {
-    pub group_id: i64,
-    pub user_id: Uuid,
+    /// 省略可。指定する場合はパスのグループ ID と一致していなければならない。
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    /// 追加するユーザー。`user_id` か `username` のどちらか一方を指定する。
+    /// 全ユーザーを閲覧できない manager は ID を調べられないため、ユーザー名でも
+    /// 指定できるようにしている。
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MemberRolePut {
+    pub role: GroupRole,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +225,7 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_user).patch(update_user).delete(delete_user),
         )
         .route("/users/:user_id/groups", get(list_user_groups))
+        .route("/users/:user_id/permissions", get(list_user_permissions))
         .route("/users/:user_id/revoke-tokens", post(revoke_tokens))
         .route("/groups", post(create_group).get(list_groups))
         .route(
@@ -204,7 +236,19 @@ pub fn router() -> Router<Arc<AppState>> {
             "/groups/:group_id/members",
             post(add_member).get(list_members),
         )
-        .route("/groups/:group_id/members/:user_id", delete(remove_member))
+        .route(
+            "/groups/:group_id/members/:user_id",
+            put(set_member_role).delete(remove_member),
+        )
+        .route(
+            "/groups/:group_id/permissions",
+            get(list_group_permissions),
+        )
+        // アプリ権限の名前は `/` を含むため、ワイルドカードで受ける。
+        .route(
+            "/groups/:group_id/permissions/*permission",
+            put(grant_group_permission).delete(revoke_group_permission),
+        )
         .route(
             "/service-clients",
             post(create_service_client).get(list_service_clients),
@@ -347,9 +391,13 @@ async fn introspect(
 async fn me(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
-) -> Result<Json<UserResponse>, ApiError> {
-    let is_admin = state.db.users().is_admin(user.id, None).await?;
-    Ok(Json(UserResponse::from_user(user, is_admin)))
+) -> Result<Json<MeResponse>, ApiError> {
+    let permissions = state.db.users().permissions(user.id, None).await?;
+    let is_admin = permissions.contains(PERM_ADMIN);
+    Ok(Json(MeResponse {
+        user: UserResponse::from_user(user, is_admin),
+        permissions,
+    }))
 }
 
 async fn create_user(
@@ -494,11 +542,27 @@ async fn list_user_groups(
     Ok(Json(groups.into_iter().map(Into::into).collect()))
 }
 
+async fn list_user_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Caller(access): Caller,
+) -> Result<Json<PermissionSet>, ApiError> {
+    require(&state, &access, Action::ReadUser(user_id)).await?;
+    if state.db.users().get_by_id(user_id, None).await?.is_none() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "User not found"));
+    }
+    Ok(Json(state.db.users().permissions(user_id, None).await?))
+}
+
 async fn create_group(
     State(state): State<Arc<AppState>>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
     Json(body): Json<GroupCreate>,
 ) -> Result<(StatusCode, Json<GroupResponse>), ApiError> {
+    require(&state, &access, Action::CreateGroup).await?;
+    if body.is_admin {
+        require(&state, &access, Action::Administer).await?;
+    }
     let group = state
         .db
         .groups()
@@ -535,21 +599,31 @@ async fn get_group(
     Caller(access): Caller,
 ) -> Result<Json<GroupResponse>, ApiError> {
     require(&state, &access, Action::ReadGroup(group_id)).await?;
-    let group = state
+    Ok(Json(find_group(&state, group_id).await?.into()))
+}
+
+async fn find_group(state: &AppState, group_id: i64) -> Result<Group, ApiError> {
+    state
         .db
         .groups()
         .get_by_id(group_id, None)
         .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Group not found"))?;
-    Ok(Json(group.into()))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Group not found"))
 }
 
 async fn update_group(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
     Json(body): Json<GroupPatch>,
 ) -> Result<Json<GroupResponse>, ApiError> {
+    require(&state, &access, Action::WriteGroup(group_id)).await?;
+    if body.is_admin.is_some() {
+        let current = find_group(&state, group_id).await?;
+        if body.is_admin != Some(current.is_admin) {
+            require(&state, &access, Action::Administer).await?;
+        }
+    }
     let updated = state
         .db
         .groups()
@@ -570,8 +644,9 @@ async fn update_group(
 async fn delete_group(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::WriteGroup(group_id)).await?;
     if !state.db.groups().delete(group_id, None).await? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Group not found"));
     }
@@ -581,18 +656,32 @@ async fn delete_group(
 async fn add_member(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
     Json(body): Json<GroupMember>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    if body.group_id != group_id {
+    require(&state, &access, Action::ManageMembers(group_id)).await?;
+    if body.group_id.is_some_and(|id| id != group_id) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "group_id mismatch"));
     }
-    if !state
-        .db
-        .groups()
-        .add_user(group_id, body.user_id, None)
-        .await?
-    {
+    let user_id = match (body.user_id, body.username) {
+        (Some(id), None) => id,
+        (None, Some(name)) => {
+            state
+                .db
+                .users()
+                .get_by_username(&name, None)
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "User not found"))?
+                .id
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "specify either user_id or username",
+            ))
+        }
+    };
+    if !state.db.groups().add_user(group_id, user_id, None).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "Already a member"));
     }
     Ok((
@@ -604,8 +693,9 @@ async fn add_member(
 async fn remove_member(
     State(state): State<Arc<AppState>>,
     Path((group_id, user_id)): Path<(i64, Uuid)>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::ManageMembers(group_id)).await?;
     if !state
         .db
         .groups()
@@ -621,15 +711,83 @@ async fn list_members(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
     Caller(access): Caller,
-) -> Result<Json<Vec<UserResponse>>, ApiError> {
+) -> Result<Json<Vec<MemberResponse>>, ApiError> {
     require(&state, &access, Action::ReadGroup(group_id)).await?;
-    let members = state.db.groups().get_members(group_id, None).await?;
+    let members = state.db.groups().list_memberships(group_id, None).await?;
     let mut out = Vec::with_capacity(members.len());
     for m in members {
-        let admin = state.db.users().is_admin(m.id, None).await?;
-        out.push(UserResponse::from_user(m, admin));
+        let admin = state.db.users().is_admin(m.user.id, None).await?;
+        out.push(MemberResponse {
+            user: UserResponse::from_user(m.user, admin),
+            role: m.role,
+        });
     }
     Ok(Json(out))
+}
+
+/// 役割の変更は manager 自身には許さない。manager が別の manager を任命できると、
+/// 委譲の範囲が広がり続けるため。
+async fn set_member_role(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, user_id)): Path<(i64, Uuid)>,
+    Caller(access): Caller,
+    Json(body): Json<MemberRolePut>,
+) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::WriteGroup(group_id)).await?;
+    if !state
+        .db
+        .groups()
+        .set_role(group_id, user_id, body.role, None)
+        .await?
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Member not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// グループに付与されている権限。含意は展開しない。
+async fn list_group_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(group_id): Path<i64>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<String>>, ApiError> {
+    require(&state, &access, Action::ReadGroup(group_id)).await?;
+    find_group(&state, group_id).await?;
+    Ok(Json(state.db.groups().permissions(group_id, None).await?))
+}
+
+/// 権限の付与・剥奪に必要な操作。システム権限は `admin` だけが扱える。
+fn grant_action(group_id: i64, permission: &str) -> Action {
+    if is_system_permission(permission) {
+        Action::Administer
+    } else {
+        Action::WriteGroup(group_id)
+    }
+}
+
+async fn grant_group_permission(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, permission)): Path<(i64, String)>,
+    Caller(access): Caller,
+) -> Result<StatusCode, ApiError> {
+    require(&state, &access, grant_action(group_id, &permission)).await?;
+    state.db.groups().grant(group_id, &permission, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_group_permission(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, permission)): Path<(i64, String)>,
+    Caller(access): Caller,
+) -> Result<StatusCode, ApiError> {
+    require(&state, &access, grant_action(group_id, &permission)).await?;
+    if !state.db.groups().revoke(group_id, &permission, None).await? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Permission not granted",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_service_client(

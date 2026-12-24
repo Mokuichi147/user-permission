@@ -9,11 +9,12 @@ use sqlx::Row;
 use crate::database::Backend;
 use crate::error::{Error, Result};
 use crate::password::{hash, verify};
+use crate::permission::{PERM_GROUPS_READ, PERM_USERS_READ};
 
 /// Read-only scope over the user directory.
-pub const SCOPE_USERS_READ: &str = "users:read";
+pub const SCOPE_USERS_READ: &str = PERM_USERS_READ;
 /// Read-only scope over groups and membership.
-pub const SCOPE_GROUPS_READ: &str = "groups:read";
+pub const SCOPE_GROUPS_READ: &str = PERM_GROUPS_READ;
 
 /// Every scope a service client may be granted. There are deliberately no
 /// write or admin scopes: a service token can never mutate state.

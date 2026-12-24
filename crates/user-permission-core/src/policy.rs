@@ -12,13 +12,18 @@ use uuid::Uuid;
 
 use crate::database::{Database, Principal};
 use crate::error::{Error, Result};
-use crate::service_client::{SCOPE_GROUPS_READ, SCOPE_USERS_READ};
+use crate::group::GroupRole;
+use crate::permission::{
+    is_system_permission, PermissionSet, PERM_ADMIN, PERM_GROUPS_READ, PERM_GROUPS_WRITE,
+    PERM_USERS_READ, PERM_USERS_WRITE,
+};
 
 /// トークンを解決した結果の呼び出し元。[`Database::resolve_access`] で得る。
 #[derive(Debug, Clone)]
 pub struct Access {
     pub principal: Principal,
-    pub is_admin: bool,
+    /// 解決した時点で持っている権限。トークンではなく DB の値から求める。
+    pub permissions: PermissionSet,
 }
 
 impl Access {
@@ -30,11 +35,13 @@ impl Access {
         }
     }
 
-    fn has_scope(&self, scope: &str) -> bool {
-        match &self.principal {
-            Principal::User(_) => false,
-            Principal::Service { scopes, .. } => scopes.iter().any(|s| s == scope),
-        }
+    /// `permission` を持っているか。
+    pub fn can(&self, permission: &str) -> bool {
+        self.permissions.contains(permission)
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.can(PERM_ADMIN)
     }
 }
 
@@ -45,14 +52,20 @@ pub enum Action {
     ReadUsers,
     /// 特定ユーザーの閲覧。
     ReadUser(Uuid),
+    CreateUser,
     /// 特定ユーザーの編集・無効化・削除・トークン失効。
     WriteUser(Uuid),
     /// 全グループの閲覧。
     ReadGroups,
     /// 特定グループとそのメンバーの閲覧。
     ReadGroup(i64),
-    /// グループの作成・変更・削除、メンバー管理、サービスクライアントの管理など、
-    /// 上記以外の管理操作。
+    CreateGroup,
+    /// 特定グループの変更・削除、メンバーの役割変更。
+    WriteGroup(i64),
+    /// 特定グループのメンバーの追加・削除。
+    ManageMembers(i64),
+    /// システム権限の付与・剥奪、サービスクライアントの管理など、`admin` だけに
+    /// 許す操作。
     Administer,
 }
 
@@ -63,41 +76,64 @@ impl Database {
         let Some(principal) = self.resolve_principal(token).await? else {
             return Ok(None);
         };
-        let is_admin = match &principal {
-            Principal::User(user) => self.users().is_admin(user.id, None).await?,
-            Principal::Service { .. } => false,
+        let permissions = match &principal {
+            Principal::User(user) => self.users().permissions(user.id, None).await?,
+            Principal::Service { scopes, .. } => PermissionSet::from_granted(scopes.clone()),
         };
         Ok(Some(Access {
             principal,
-            is_admin,
+            permissions,
         }))
     }
 
     /// `access` に `action` を許可するかどうかを判定する。
+    ///
+    /// 権限の昇格を防ぐため、システム権限を持つグループとそのメンバーは
+    /// `admin` だけが変更できる。これがないと、`groups:write` やグループの
+    /// manager は自分を管理者グループへ加えられ、`users:write` は管理者の
+    /// パスワードを変更して成り代われる。
     pub async fn authorize(&self, access: &Access, action: Action) -> Result<bool> {
-        if access.is_admin {
+        if access.is_admin() {
             return Ok(true);
         }
         let me = access.user_id();
         Ok(match action {
-            Action::ReadUsers => access.has_scope(SCOPE_USERS_READ),
-            Action::ReadUser(id) => me == Some(id) || access.has_scope(SCOPE_USERS_READ),
-            Action::WriteUser(id) => me == Some(id),
-            Action::ReadGroups => access.has_scope(SCOPE_GROUPS_READ),
+            Action::ReadUsers => access.can(PERM_USERS_READ),
+            Action::ReadUser(id) => me == Some(id) || access.can(PERM_USERS_READ),
+            Action::CreateUser => access.can(PERM_USERS_WRITE),
+            Action::WriteUser(id) => {
+                me == Some(id)
+                    || (access.can(PERM_USERS_WRITE)
+                        && !self.users().permissions(id, None).await?.has_system())
+            }
+            Action::ReadGroups => access.can(PERM_GROUPS_READ),
             Action::ReadGroup(id) => {
-                access.has_scope(SCOPE_GROUPS_READ)
-                    || match me {
-                        Some(me) => self
-                            .groups()
-                            .get_user_groups(me, None)
-                            .await?
-                            .iter()
-                            .any(|g| g.id == id),
-                        None => false,
-                    }
+                access.can(PERM_GROUPS_READ) || self.role_in(me, id).await?.is_some()
+            }
+            Action::CreateGroup => access.can(PERM_GROUPS_WRITE),
+            Action::WriteGroup(id) => {
+                access.can(PERM_GROUPS_WRITE) && !self.is_system_group(id).await?
+            }
+            Action::ManageMembers(id) => {
+                (access.can(PERM_GROUPS_WRITE)
+                    || self.role_in(me, id).await? == Some(GroupRole::Manager))
+                    && !self.is_system_group(id).await?
             }
             Action::Administer => false,
         })
+    }
+
+    async fn role_in(&self, user_id: Option<Uuid>, group_id: i64) -> Result<Option<GroupRole>> {
+        match user_id {
+            Some(user_id) => self.groups().role_of(group_id, user_id, None).await,
+            None => Ok(None),
+        }
+    }
+
+    /// システム権限を 1 つでも付与されたグループか。
+    async fn is_system_group(&self, group_id: i64) -> Result<bool> {
+        let granted = self.groups().permissions(group_id, None).await?;
+        Ok(granted.iter().any(|p| is_system_permission(p)))
     }
 }
 
@@ -134,9 +170,9 @@ impl AdminGuardedTx {
 pub(crate) async fn active_admin_exists(conn: &mut SqliteConnection) -> Result<bool> {
     let row: Option<(i64,)> = sqlx::query_as(
         "SELECT 1 FROM user_groups ug \
-         JOIN groups g ON g.id = ug.group_id \
+         JOIN group_permissions gp ON gp.group_id = ug.group_id \
          JOIN users u ON u.id = ug.user_id \
-         WHERE g.is_admin = 1 AND u.is_active = 1 LIMIT 1",
+         WHERE gp.permission = 'admin' AND u.is_active = 1 LIMIT 1",
     )
     .fetch_optional(conn)
     .await?;
