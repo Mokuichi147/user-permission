@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::database::Principal;
 use crate::error::{Error, Result};
+use crate::permission::PermissionSet;
 
 pub(crate) struct RelayBackend {
     client: reqwest::Client,
@@ -218,10 +219,15 @@ impl RelayBackend {
         Ok(resp.json().await?)
     }
 
-    /// Resolve `token` to its [`Principal`] via `POST /introspect`. Returns
+    /// Resolve `token` to its [`Principal`] and effective permissions via
+    /// `POST /introspect`. The permissions are `None` when the server predates
+    /// them, so callers can tell "none granted" from "unknown". Returns
     /// `Ok(None)` when the token is rejected (401), mirroring the local backend
     /// which returns `None` for an invalid/expired token rather than erroring.
-    pub(crate) async fn introspect(&self, token: &str) -> Result<Option<Principal>> {
+    pub(crate) async fn introspect(
+        &self,
+        token: &str,
+    ) -> Result<Option<(Principal, Option<PermissionSet>)>> {
         let resp = self.send("POST", "/introspect", None, Some(token)).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(None);
@@ -242,12 +248,19 @@ impl RelayBackend {
             status: 200,
             body: "no principal in /introspect response".into(),
         })?;
-        Ok(Some(serde_json::from_value(principal).map_err(|e| {
-            Error::Relay {
-                status: 200,
-                body: format!("invalid principal in /introspect response: {e}"),
-            }
-        })?))
+        let invalid = |what: &str, e: serde_json::Error| Error::Relay {
+            status: 200,
+            body: format!("invalid {what} in /introspect response: {e}"),
+        };
+        let principal =
+            serde_json::from_value(principal).map_err(|e| invalid("principal", e))?;
+        let permissions = body
+            .get("permissions")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| invalid("permissions", e))?;
+        Ok(Some((principal, permissions)))
     }
 
     /// Like `request_json` but returns `Ok(None)` on 404.
@@ -270,7 +283,9 @@ impl RelayBackend {
         Ok(Some(resp.json().await?))
     }
 
-    /// Returns `true` if status is 204 (No Content).
+    /// Returns `true` for 204 (No Content) and `false` for 404. Anything else —
+    /// a refusal (401/403), a conflict such as removing the last admin (409), or
+    /// a server error — is an `Err`, so callers never mistake it for "not found".
     pub(crate) async fn request_no_content(
         &self,
         method: &str,
@@ -279,9 +294,18 @@ impl RelayBackend {
         auth: Option<&str>,
     ) -> Result<bool> {
         let resp = self.send(method, path, body, auth).await?;
-        Ok(resp.status() == reqwest::StatusCode::NO_CONTENT)
+        match resp.status().as_u16() {
+            204 => Ok(true),
+            404 => Ok(false),
+            status => Err(Error::Relay {
+                status,
+                body: resp.text().await.unwrap_or_default(),
+            }),
+        }
     }
 
+    /// Returns `true` for `expected`, and `false` for 404 / 409 (missing target
+    /// or already present). Anything else is an `Err`.
     pub(crate) async fn request_no_content_strict(
         &self,
         method: &str,
@@ -291,7 +315,14 @@ impl RelayBackend {
         expected: u16,
     ) -> Result<bool> {
         let resp = self.send(method, path, body, auth).await?;
-        Ok(resp.status().as_u16() == expected)
+        match resp.status().as_u16() {
+            status if status == expected => Ok(true),
+            404 | 409 => Ok(false),
+            status => Err(Error::Relay {
+                status,
+                body: resp.text().await.unwrap_or_default(),
+            }),
+        }
     }
 
     async fn send(

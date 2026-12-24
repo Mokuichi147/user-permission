@@ -21,6 +21,10 @@ pub struct WebConfig {
     pub login_max_failures: u32,
     /// ロックアウトの継続時間。
     pub login_lockout: Duration,
+    /// 認証なしのユーザー登録 (`POST /users` と WebUI の登録画面) を受け付ける。
+    /// 既定は無効。有効にしても、管理者がまだいない間は受け付けない。最初の
+    /// ユーザーは管理者になるため、先に登録した他人に乗っ取られるのを防ぐ。
+    pub allow_registration: bool,
 }
 
 impl Default for WebConfig {
@@ -34,6 +38,7 @@ impl Default for WebConfig {
             cookie_secure: false,
             login_max_failures: 5,
             login_lockout: Duration::from_secs(300),
+            allow_registration: false,
         }
     }
 }
@@ -52,5 +57,10 @@ impl AppState {
             config,
             login_guard,
         }
+    }
+
+    /// 認証なしのユーザー登録を今受け付けてよいか。
+    pub async fn registration_open(&self) -> Result<bool, user_permission_core::Error> {
+        Ok(self.config.allow_registration && !self.db.needs_admin_bootstrap().await?)
     }
 }

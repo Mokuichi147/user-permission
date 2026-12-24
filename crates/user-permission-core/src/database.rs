@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,9 +6,12 @@ use jsonwebtoken::Algorithm;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
+use crate::app::{AppManager, Permission};
 use crate::error::{Error, Result};
 use crate::group::GroupManager;
 use crate::password::PasswordPolicy;
+use crate::permission::SYSTEM_PERMISSIONS;
+use crate::policy::active_admin_exists;
 use crate::relay::RelayBackend;
 use crate::service_client::ServiceClientManager;
 use crate::token::TokenManager;
@@ -206,6 +209,30 @@ impl Database {
         GroupManager::new(self.backend.clone())
     }
 
+    pub fn apps(&self) -> AppManager {
+        AppManager::new(self.backend.clone())
+    }
+
+    /// 付与できるすべての権限 (システム権限と、登録済みアプリの権限)。
+    pub async fn list_permissions(&self, token: Option<&str>) -> Result<Vec<Permission>> {
+        match &*self.backend {
+            Backend::Local(local) => {
+                local.verify_if_present(token)?;
+                let rows =
+                    sqlx::query("SELECT * FROM permissions ORDER BY app_key IS NOT NULL, name")
+                        .fetch_all(&local.pool)
+                        .await?;
+                rows.iter().map(Permission::from_row).collect()
+            }
+            Backend::Relay(relay) => {
+                let bearer = relay.resolve_auth(token);
+                relay
+                    .request_json("GET", "/permissions", None, bearer.as_deref())
+                    .await
+            }
+        }
+    }
+
     pub fn service_clients(&self) -> ServiceClientManager {
         ServiceClientManager::new(self.backend.clone())
     }
@@ -287,11 +314,18 @@ impl Database {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    // トークンの期限内でも、クライアントが削除・無効化・失効
+                    // していれば拒否する。
+                    let client = self.service_clients().get_by_client_id(&client_id).await?;
+                    let Some(client) = client.filter(|c| c.is_usable()) else {
+                        return Ok(None);
+                    };
                     let scopes = claims
                         .get("scope")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .split_whitespace()
+                        .filter(|s| client.scopes.iter().any(|c| c == s))
                         .map(str::to_string)
                         .collect();
                     return Ok(Some(Principal::Service { client_id, scopes }));
@@ -320,7 +354,7 @@ impl Database {
                     _ => Ok(None),
                 }
             }
-            Backend::Relay(relay) => relay.introspect(token).await,
+            Backend::Relay(relay) => Ok(relay.introspect(token).await?.map(|(p, _)| p)),
         }
     }
 
@@ -342,9 +376,21 @@ impl Database {
         }
     }
 
+    /// 有効な管理者がまだ 1 人もいないか。リレーでは中央サーバーが管理者を
+    /// 用意するため、常に `false`。
+    pub async fn needs_admin_bootstrap(&self) -> Result<bool> {
+        match &*self.backend {
+            Backend::Local(local) => {
+                let mut conn = local.pool.acquire().await?;
+                Ok(!active_admin_exists(&mut conn).await?)
+            }
+            Backend::Relay(_) => Ok(false),
+        }
+    }
+
     /// Ensure an admin user exists (local backend only).
     ///
-    /// If any admin already exists, this is a no-op returning `Ok(None)`.
+    /// If any active admin already exists, this is a no-op returning `Ok(None)`.
     /// Otherwise the named user is created if missing, then promoted to admin,
     /// and returned as `Ok(Some(user))`. For relay backends this always returns
     /// `Ok(None)`: the central server owns admin provisioning, so a client must
@@ -355,24 +401,17 @@ impl Database {
         password: &str,
         display_name: &str,
     ) -> Result<Option<User>> {
-        let local = match &*self.backend {
-            Backend::Local(local) => local,
-            Backend::Relay(_) => return Ok(None),
-        };
-
-        let admin_exists: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM user_groups ug \
-             JOIN groups g ON ug.group_id = g.id \
-             WHERE g.is_admin = 1 LIMIT 1",
-        )
-        .fetch_optional(&local.pool)
-        .await?;
-        if admin_exists.is_some() {
+        if !self.needs_admin_bootstrap().await? {
             return Ok(None);
         }
 
         let users = self.users();
         let user = match users.get_by_username(username, None).await? {
+            Some(u) if !u.is_active => {
+                return Err(Error::InvalidArgument(format!(
+                    "user '{username}' is inactive and cannot be made an administrator"
+                )))
+            }
             Some(u) => u,
             None => users.create(username, password, display_name, None).await?,
         };
@@ -387,24 +426,20 @@ async fn run_migrations(pool: &SqlitePool, db_path: &Path) -> Result<()> {
     // 素通りしてしまうため最初に実行する。
     migrate_users_to_uuid(pool, db_path).await?;
 
-    // 0001_init creates tables (with `is_admin` column on `groups`) idempotently.
-    // For databases predating `is_admin`, we ALTER TABLE if the column is missing.
+    // 0001 creates the base tables idempotently.
     sqlx::query(include_str!("../migrations/0001_init.sql"))
         .execute(pool)
         .await?;
 
-    let rows = sqlx::query("PRAGMA table_info(groups)")
-        .fetch_all(pool)
+    // `user_groups.role`, ALTERed in for databases predating the column (0001
+    // includes it on fresh databases).
+    if !has_column(pool, "user_groups", "role").await? {
+        sqlx::query(
+            "ALTER TABLE user_groups ADD COLUMN role TEXT NOT NULL DEFAULT 'member' \
+             CHECK (role IN ('member', 'manager'))",
+        )
+        .execute(pool)
         .await?;
-    let has_is_admin = rows.iter().any(|r| {
-        r.try_get::<String, _>("name")
-            .map(|n| n == "is_admin")
-            .unwrap_or(false)
-    });
-    if !has_is_admin {
-        sqlx::query("ALTER TABLE groups ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
-            .execute(pool)
-            .await?;
     }
 
     // 0003 creates the service_clients table idempotently.
@@ -414,21 +449,89 @@ async fn run_migrations(pool: &SqlitePool, db_path: &Path) -> Result<()> {
 
     // 0004: `users.token_version` for token revocation, ALTERed in for
     // databases predating the column (0001 includes it on fresh databases).
-    let rows = sqlx::query("PRAGMA table_info(users)")
-        .fetch_all(pool)
-        .await?;
-    let has_token_version = rows.iter().any(|r| {
-        r.try_get::<String, _>("name")
-            .map(|n| n == "token_version")
-            .unwrap_or(false)
-    });
-    if !has_token_version {
+    if !has_column(pool, "users", "token_version").await? {
         sqlx::query("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
             .execute(pool)
             .await?;
     }
 
+    // 0006: 権限テーブル。システム権限の一覧は Rust 側の定義を正とし、起動の
+    // たびに登録し直す。
+    sqlx::query(include_str!("../migrations/0006_permissions.sql"))
+        .execute(pool)
+        .await?;
+    for (name, description) in SYSTEM_PERMISSIONS {
+        sqlx::query(
+            "INSERT INTO permissions (name, description) VALUES (?, ?) \
+             ON CONFLICT(name) DO UPDATE SET description = excluded.description",
+        )
+        .bind(name)
+        .bind(description)
+        .execute(pool)
+        .await?;
+    }
+    migrate_is_admin_to_permission(pool, db_path).await?;
+
     Ok(())
+}
+
+async fn has_column(pool: &SqlitePool, table: &str, column: &str) -> Result<bool> {
+    let row = sqlx::query("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+        .bind(table)
+        .bind(column)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.is_some())
+}
+
+/// `groups.is_admin` 列を `admin` 権限の付与へ移し、列を削除する。列を残すと
+/// 管理者の定義が 2 か所になるため。実行前に `<db>.pre-permissions.bak` へ
+/// バックアップする。
+async fn migrate_is_admin_to_permission(pool: &SqlitePool, db_path: &Path) -> Result<()> {
+    if !has_column(pool, "groups", "is_admin").await? {
+        return Ok(());
+    }
+    backup_database(pool, db_path, "pre-permissions", "groups.is_admin を権限テーブル").await?;
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO group_permissions (group_id, permission) \
+         SELECT id, 'admin' FROM groups WHERE is_admin = 1",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("ALTER TABLE groups DROP COLUMN is_admin")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// DB をファイルごと `<db>.<label>.bak` へ複製する (WAL の内容も含めるため
+/// `VACUUM INTO` を使う)。tracing 依存を core に増やさず、標準エラーへ一度だけ
+/// 知らせる。
+async fn backup_database(
+    pool: &SqlitePool,
+    db_path: &Path,
+    label: &str,
+    subject: &str,
+) -> Result<PathBuf> {
+    // 旧バージョンで開き直した後の再移行などで、最初のバックアップを上書きしない。
+    let mut backup = db_path.with_extension(format!("db.{label}.bak"));
+    let mut suffix = 1;
+    while backup.exists() {
+        suffix += 1;
+        backup = db_path.with_extension(format!("db.{label}.bak.{suffix}"));
+    }
+    sqlx::query("VACUUM INTO ?")
+        .bind(backup.to_string_lossy().to_string())
+        .execute(pool)
+        .await?;
+    eprintln!(
+        "user-permission: {subject}へ移行します(バックアップ: {})",
+        backup.display()
+    );
+    Ok(backup)
 }
 
 /// `users.id` が旧スキーマ (INTEGER 連番) の場合、全ユーザーに UUID v7 を
@@ -455,14 +558,7 @@ async fn migrate_users_to_uuid(pool: &SqlitePool, db_path: &Path) -> Result<()> 
             .unwrap_or(false)
     });
 
-    // 再構築前にファイルごとバックアップ(WAL の内容も含めるため VACUUM INTO)。
-    let backup = db_path.with_extension("db.pre-uuid.bak");
-    let _ = std::fs::remove_file(&backup);
-    sqlx::query("VACUUM INTO ?")
-        .bind(backup.to_string_lossy().to_string())
-        .execute(pool)
-        .await?;
-    tracing_backup_note(&backup);
+    let backup = backup_database(pool, db_path, "pre-uuid", "users.id を UUID ").await?;
 
     // 外部キー制約の一時無効化はトランザクション外でのみ有効なため、
     // 単一コネクション上で OFF → 再構築 → ON の順に実行する。
@@ -566,14 +662,6 @@ async fn migrate_users_to_uuid(pool: &SqlitePool, db_path: &Path) -> Result<()> 
         )));
     }
     Ok(())
-}
-
-fn tracing_backup_note(backup: &Path) {
-    // tracing 依存を core に増やさず、標準エラーへ一度だけ知らせる。
-    eprintln!(
-        "user-permission: users.id を UUID へ移行します(バックアップ: {})",
-        backup.display()
-    );
 }
 
 /// `meta` テーブルから server_id を読み出し、無ければ UUID v7 を生成して永続化する。

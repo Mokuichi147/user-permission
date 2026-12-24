@@ -1,12 +1,20 @@
-<tr id="member-row-{{ group.id }}-{{ u.id }}" class="border-t">
-  <td class="px-3 py-2">{{ u.id }}</td>
-  <td class="px-3 py-2 font-mono">{{ u.username }}</td>
-  <td class="px-3 py-2">{{ u.display_name }}</td>
-  <td class="px-3 py-2 text-right">
-    {% if is_admin %}
-    <button class="text-red-600 hover:underline"
-      hx-delete="{{ prefix }}/groups/{{ group.id }}/members/{{ u.id }}"
-      hx-target="#member-row-{{ group.id }}-{{ u.id }}"
+<tr id="member-row-{{ group.id }}-{{ m.user.id }}" class="border-t">
+  <td class="px-3 py-2">{{ m.user.id }}</td>
+  <td class="px-3 py-2 font-mono">{{ m.user.username }}</td>
+  <td class="px-3 py-2">{{ m.user.display_name }}</td>
+  <td class="px-3 py-2">{% if m.role.as_str() == "manager" %}マネージャー{% else %}メンバー{% endif %}</td>
+  <td class="px-3 py-2 text-right whitespace-nowrap">
+    {% if can_write %}
+    <button class="text-amber-700 hover:underline"
+      hx-post="{{ prefix }}/groups/{{ group.id }}/members/{{ m.user.id }}/role"
+      hx-vals='{"role": "{% if m.role.as_str() == "manager" %}member{% else %}manager{% endif %}"}'
+      hx-target="closest tr"
+      hx-swap="outerHTML">{% if m.role.as_str() == "manager" %}メンバーに戻す{% else %}マネージャーにする{% endif %}</button>
+    {% endif %}
+    {% if can_manage_members %}
+    <button class="text-red-600 hover:underline ml-2"
+      hx-delete="{{ prefix }}/groups/{{ group.id }}/members/{{ m.user.id }}"
+      hx-target="closest tr"
       hx-swap="outerHTML"
       hx-confirm="メンバーから削除しますか？">削除</button>
     {% endif %}

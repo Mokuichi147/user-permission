@@ -49,6 +49,10 @@ pub enum Error {
 
     #[error("weak password: {0}")]
     WeakPassword(String),
+
+    /// 有効な管理者が 1 人もいなくなる変更を拒否した。
+    #[error("operation would leave no active administrator")]
+    LastAdmin,
 }
 
 impl Error {

@@ -15,6 +15,7 @@
     <nav class="flex gap-4 text-sm items-center">
       <a href="{{ prefix }}/users" class="hover:underline">ユーザー</a>
       <a href="{{ prefix }}/groups" class="hover:underline">グループ</a>
+      {% if is_admin %}<a href="{{ prefix }}/apps" class="hover:underline">アプリ</a>{% endif %}
       <a href="{{ prefix }}/me" class="text-slate-500 hover:text-slate-800 hover:underline">{% if u.display_name.is_empty() %}{{ u.username }}{% else %}{{ u.display_name }}{% endif %}</a>
       {% if is_admin %}<span class="inline-block bg-amber-100 text-amber-800 text-xs px-2 py-0.5 rounded">管理者</span>{% endif %}
       <form method="post" action="{{ prefix }}/logout" class="inline">
@@ -24,13 +25,27 @@
     {% else %}
     <nav class="flex gap-4 text-sm">
       <a href="{{ prefix }}/login" class="hover:underline">ログイン</a>
-      <a href="{{ prefix }}/register" class="hover:underline">登録</a>
     </nav>
     {% endif %}
   </div>
 </header>
 <main class="max-w-5xl mx-auto p-4">
+<div id="action-error" role="alert" hidden class="mb-4 bg-red-50 border border-red-200 text-red-700 text-sm rounded px-3 py-2"></div>
 {% block content %}{% endblock %}
 </main>
+<script>
+// 行内のボタン操作が拒否されたとき、理由を画面上部に出す。フォームは自分の
+// エラー欄を持っているので対象外。
+(() => {
+  const box = document.getElementById('action-error');
+  document.addEventListener('htmx:beforeRequest', () => { box.hidden = true; });
+  document.addEventListener('htmx:responseError', (e) => {
+    if (e.detail.elt.tagName === 'FORM') return;
+    box.textContent = e.detail.xhr.responseText || '操作に失敗しました';
+    box.hidden = false;
+    box.scrollIntoView({ block: 'nearest' });
+  });
+})();
+</script>
 </body>
 </html>

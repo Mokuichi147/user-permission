@@ -18,21 +18,30 @@
 //! # }
 //! ```
 
+mod app;
 mod database;
 mod error;
 mod group;
 mod password;
+mod permission;
+mod policy;
 mod relay;
 mod service_client;
 mod token;
 mod user;
 
+pub use app::{App, AppManager, Permission};
 pub use database::{Database, Principal};
 pub use error::{Error, Result};
-pub use group::{Group, GroupManager, GroupUpdate};
+pub use group::{Group, GroupManager, GroupRole, GroupUpdate, Membership};
 pub use password::{
     validate as validate_password, PasswordPolicy, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
 };
+pub use permission::{
+    app_of, is_system_permission, PermissionSet, PERM_ADMIN, PERM_GROUPS_READ, PERM_GROUPS_WRITE,
+    PERM_USERS_READ, PERM_USERS_WRITE, SYSTEM_PERMISSIONS,
+};
+pub use policy::{Access, Action};
 pub use service_client::{
     validate_scopes, ServiceClient, ServiceClientManager, ALL_SCOPES, SCOPE_GROUPS_READ,
     SCOPE_USERS_READ,

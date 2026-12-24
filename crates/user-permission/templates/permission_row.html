@@ -1,0 +1,15 @@
+<tr class="border-t">
+  <td class="px-3 py-2 font-mono">{{ p.name }}</td>
+  <td class="px-3 py-2 text-slate-600">{{ p.description }}</td>
+  <td class="px-3 py-2">{% if p.granted %}<span class="text-green-600">付与済み</span>{% else %}<span class="text-slate-400">なし</span>{% endif %}</td>
+  <td class="px-3 py-2 text-right whitespace-nowrap">
+    {% if p.can_change %}
+    <button class="{% if p.granted %}text-red-600{% else %}text-blue-600{% endif %} hover:underline"
+      hx-post="{{ prefix }}/groups/{{ group.id }}/permissions"
+      hx-vals='{"permission": "{{ p.name }}", "grant": {% if p.granted %}false{% else %}true{% endif %}}'
+      hx-target="closest tr"
+      hx-swap="outerHTML"
+      hx-confirm="{{ p.name }} を{% if p.granted %}剥奪{% else %}付与{% endif %}しますか？">{% if p.granted %}剥奪{% else %}付与{% endif %}</button>
+    {% endif %}
+  </td>
+</tr>

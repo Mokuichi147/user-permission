@@ -2,13 +2,16 @@ use std::sync::Arc;
 
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use user_permission_core::{GroupUpdate, Principal, User, UserUpdate};
+use user_permission_core::{
+    Action, App, Group, GroupRole, GroupUpdate, Permission, PermissionSet,
+    Principal, User, UserUpdate, PERM_ADMIN,
+};
 use uuid::Uuid;
 
-use crate::auth::{AdminUser, AuthUser, GroupsRead, UsersRead};
+use crate::auth::{forbidden, require, AdminUser, AuthUser, Caller};
 use crate::error::ApiError;
 use crate::state::AppState;
 
@@ -61,6 +64,21 @@ impl UserResponse {
             updated_at: user.updated_at,
         }
     }
+}
+
+/// `GET /me`。`permissions` は含意を展開した、実際に使える権限の一覧。
+#[derive(Serialize)]
+pub struct MeResponse {
+    #[serde(flatten)]
+    pub user: UserResponse,
+    pub permissions: PermissionSet,
+}
+
+#[derive(Serialize)]
+pub struct MemberResponse {
+    #[serde(flatten)]
+    pub user: UserResponse,
+    pub role: GroupRole,
 }
 
 #[derive(Serialize)]
@@ -133,8 +151,34 @@ pub struct GroupPatch {
 
 #[derive(Deserialize)]
 pub struct GroupMember {
-    pub group_id: i64,
-    pub user_id: Uuid,
+    /// 省略可。指定する場合はパスのグループ ID と一致していなければならない。
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    /// 追加するユーザー。`user_id` か `username` のどちらか一方を指定する。
+    /// 全ユーザーを閲覧できない manager は ID を調べられないため、ユーザー名でも
+    /// 指定できるようにしている。
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct MemberRolePut {
+    pub role: GroupRole,
+}
+
+#[derive(Deserialize)]
+pub struct IntrospectQuery {
+    /// 指定すると、そのアプリの権限だけを返す。
+    #[serde(default)]
+    pub app: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct AppPut {
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +238,7 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_user).patch(update_user).delete(delete_user),
         )
         .route("/users/:user_id/groups", get(list_user_groups))
+        .route("/users/:user_id/permissions", get(list_user_permissions))
         .route("/users/:user_id/revoke-tokens", post(revoke_tokens))
         .route("/groups", post(create_group).get(list_groups))
         .route(
@@ -204,7 +249,26 @@ pub fn router() -> Router<Arc<AppState>> {
             "/groups/:group_id/members",
             post(add_member).get(list_members),
         )
-        .route("/groups/:group_id/members/:user_id", delete(remove_member))
+        .route(
+            "/groups/:group_id/members/:user_id",
+            put(set_member_role).delete(remove_member),
+        )
+        .route(
+            "/groups/:group_id/permissions",
+            get(list_group_permissions),
+        )
+        // アプリ権限の名前は `/` を含むため、ワイルドカードで受ける。
+        .route(
+            "/groups/:group_id/permissions/*permission",
+            put(grant_group_permission).delete(revoke_group_permission),
+        )
+        .route("/permissions", get(list_permissions))
+        .route("/apps", get(list_apps))
+        .route("/apps/:key", get(get_app).put(put_app).delete(delete_app))
+        .route(
+            "/apps/:key/permissions",
+            get(list_app_permissions).put(set_app_permissions),
+        )
         .route(
             "/service-clients",
             post(create_service_client).get(list_service_clients),
@@ -316,14 +380,19 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Result<Json<ServerIn
 pub struct IntrospectResponse {
     pub server_id: String,
     pub principal: Principal,
+    /// 現在有効な権限 (含意は展開済み)。毎回 DB から求めるので、付与や剥奪は
+    /// 発行済みのトークンにもすぐ反映される。
+    pub permissions: PermissionSet,
 }
 
-/// Resolve the bearer token to its [`Principal`] (user or service client).
-/// Used by relay backends to delegate token classification to this server.
+/// Resolve the bearer token to its [`Principal`] (user or service client) and
+/// effective permissions. Apps call this to authorize their own users; relay
+/// backends use it to delegate token classification to this server.
 /// 応答には発行元の `server_id` を含み、リレークライアントが接続先の
 /// すり替わりを検出できるようにする。
 async fn introspect(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<IntrospectQuery>,
     headers: HeaderMap,
 ) -> Result<Json<IntrospectResponse>, ApiError> {
     let token = headers
@@ -332,58 +401,50 @@ async fn introspect(
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or_else(|| ApiError::unauthorized("missing token"))?;
-    let principal = state
+    let access = state
         .db
-        .resolve_principal(token)
+        .resolve_access(token)
         .await?
         .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let permissions = match &query.app {
+        Some(key) => access.permissions.for_app(key),
+        None => access.permissions,
+    };
     let server_id = state.db.server_id().await?;
     Ok(Json(IntrospectResponse {
         server_id,
-        principal,
+        principal: access.principal,
+        permissions,
     }))
-}
-
-/// ディレクトリ読み取りの閲覧範囲。サービストークン（スコープは抽出側で検証
-/// 済み）と管理者ユーザーは全体を閲覧でき、一般ユーザーは自分自身と所属
-/// グループのみに制限される。
-enum ReadAccess {
-    Full,
-    SelfOnly(User),
-}
-
-async fn read_access(state: &AppState, principal: Principal) -> Result<ReadAccess, ApiError> {
-    match principal {
-        Principal::Service { .. } => Ok(ReadAccess::Full),
-        Principal::User(user) => {
-            if state.db.users().is_admin(user.id, None).await? {
-                Ok(ReadAccess::Full)
-            } else {
-                Ok(ReadAccess::SelfOnly(user))
-            }
-        }
-    }
-}
-
-fn forbidden_directory() -> ApiError {
-    ApiError::new(
-        StatusCode::FORBIDDEN,
-        "Insufficient permissions to view other users or groups",
-    )
 }
 
 async fn me(
     State(state): State<Arc<AppState>>,
     AuthUser(user): AuthUser,
-) -> Result<Json<UserResponse>, ApiError> {
-    let is_admin = state.db.users().is_admin(user.id, None).await?;
-    Ok(Json(UserResponse::from_user(user, is_admin)))
+) -> Result<Json<MeResponse>, ApiError> {
+    let permissions = state.db.users().permissions(user.id, None).await?;
+    let is_admin = permissions.contains(PERM_ADMIN);
+    Ok(Json(MeResponse {
+        user: UserResponse::from_user(user, is_admin),
+        permissions,
+    }))
 }
 
 async fn create_user(
     State(state): State<Arc<AppState>>,
+    caller: Option<Caller>,
     Json(body): Json<UserCreate>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
+    let authorized = match &caller {
+        Some(Caller(access)) => state.db.authorize(access, Action::CreateUser).await?,
+        None => false,
+    };
+    if !authorized && !state.registration_open().await? {
+        return Err(match caller {
+            Some(_) => forbidden(),
+            None => ApiError::unauthorized("self-registration is disabled; log in first"),
+        });
+    }
     let user = state
         .db
         .users()
@@ -405,11 +466,11 @@ async fn create_user(
 
 async fn list_users(
     State(state): State<Arc<AppState>>,
-    UsersRead(principal): UsersRead,
+    Caller(access): Caller,
     Query(query): Query<UserListQuery>,
 ) -> Result<Json<Vec<UserResponse>>, ApiError> {
-    let users = match read_access(&state, principal).await? {
-        ReadAccess::Full => match query.username {
+    let users = if state.db.authorize(&access, Action::ReadUsers).await? {
+        match query.username {
             Some(username) => state
                 .db
                 .users()
@@ -418,12 +479,15 @@ async fn list_users(
                 .into_iter()
                 .collect(),
             None => state.db.users().list_all(None).await?,
-        },
+        }
+    } else if let Principal::User(me) = access.principal {
         // 一般ユーザーには自分自身だけを返す（他ユーザー名の探索を防ぐ）。
-        ReadAccess::SelfOnly(me) => match &query.username {
+        match &query.username {
             Some(username) if *username != me.username => vec![],
             _ => vec![me],
-        },
+        }
+    } else {
+        return Err(forbidden());
     };
     let mut out = Vec::with_capacity(users.len());
     for u in users {
@@ -436,13 +500,9 @@ async fn list_users(
 async fn get_user(
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<Uuid>,
-    UsersRead(principal): UsersRead,
+    Caller(access): Caller,
 ) -> Result<Json<UserResponse>, ApiError> {
-    if let ReadAccess::SelfOnly(me) = read_access(&state, principal).await? {
-        if me.id != user_id {
-            return Err(forbidden_directory());
-        }
-    }
+    require(&state, &access, Action::ReadUser(user_id)).await?;
     let user = state
         .db
         .users()
@@ -456,16 +516,10 @@ async fn get_user(
 async fn update_user(
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<Uuid>,
-    AuthUser(current): AuthUser,
+    Caller(access): Caller,
     Json(body): Json<UserPatch>,
 ) -> Result<Json<UserResponse>, ApiError> {
-    let caller_is_admin = state.db.users().is_admin(current.id, None).await?;
-    if current.id != user_id && !caller_is_admin {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Admin privileges required",
-        ));
-    }
+    require(&state, &access, Action::WriteUser(user_id)).await?;
     let updated = state
         .db
         .users()
@@ -495,15 +549,9 @@ async fn update_user(
 async fn delete_user(
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<Uuid>,
-    AuthUser(current): AuthUser,
+    Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
-    let caller_is_admin = state.db.users().is_admin(current.id, None).await?;
-    if current.id != user_id && !caller_is_admin {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Admin privileges required",
-        ));
-    }
+    require(&state, &access, Action::WriteUser(user_id)).await?;
     if !state.db.users().delete(user_id, None).await? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "User not found"));
     }
@@ -516,15 +564,9 @@ async fn delete_user(
 async fn revoke_tokens(
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<Uuid>,
-    AuthUser(current): AuthUser,
+    Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
-    let caller_is_admin = state.db.users().is_admin(current.id, None).await?;
-    if current.id != user_id && !caller_is_admin {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "Admin privileges required",
-        ));
-    }
+    require(&state, &access, Action::WriteUser(user_id)).await?;
     if !state.db.users().revoke_tokens(user_id, None).await? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "User not found"));
     }
@@ -534,22 +576,34 @@ async fn revoke_tokens(
 async fn list_user_groups(
     State(state): State<Arc<AppState>>,
     Path(user_id): Path<Uuid>,
-    UsersRead(principal): UsersRead,
+    Caller(access): Caller,
 ) -> Result<Json<Vec<GroupResponse>>, ApiError> {
-    if let ReadAccess::SelfOnly(me) = read_access(&state, principal).await? {
-        if me.id != user_id {
-            return Err(forbidden_directory());
-        }
-    }
+    require(&state, &access, Action::ReadUser(user_id)).await?;
     let groups = state.db.groups().get_user_groups(user_id, None).await?;
     Ok(Json(groups.into_iter().map(Into::into).collect()))
 }
 
+async fn list_user_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(user_id): Path<Uuid>,
+    Caller(access): Caller,
+) -> Result<Json<PermissionSet>, ApiError> {
+    require(&state, &access, Action::ReadUser(user_id)).await?;
+    if state.db.users().get_by_id(user_id, None).await?.is_none() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "User not found"));
+    }
+    Ok(Json(state.db.users().permissions(user_id, None).await?))
+}
+
 async fn create_group(
     State(state): State<Arc<AppState>>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
     Json(body): Json<GroupCreate>,
 ) -> Result<(StatusCode, Json<GroupResponse>), ApiError> {
+    require(&state, &access, Action::CreateGroup).await?;
+    if body.is_admin {
+        require(&state, &access, Action::Administer).await?;
+    }
     let group = state
         .db
         .groups()
@@ -567,57 +621,50 @@ async fn create_group(
 
 async fn list_groups(
     State(state): State<Arc<AppState>>,
-    GroupsRead(principal): GroupsRead,
+    Caller(access): Caller,
 ) -> Result<Json<Vec<GroupResponse>>, ApiError> {
-    let groups = match read_access(&state, principal).await? {
-        ReadAccess::Full => state.db.groups().list_all(None).await?,
-        ReadAccess::SelfOnly(me) => state.db.groups().get_user_groups(me.id, None).await?,
+    let groups = if state.db.authorize(&access, Action::ReadGroups).await? {
+        state.db.groups().list_all(None).await?
+    } else if let Some(me) = access.user_id() {
+        // 一般ユーザーには所属グループだけを返す。
+        state.db.groups().get_user_groups(me, None).await?
+    } else {
+        return Err(forbidden());
     };
     Ok(Json(groups.into_iter().map(Into::into).collect()))
-}
-
-/// 一般ユーザーが対象グループのメンバーでなければ 403 を返す。
-async fn ensure_group_visible(
-    state: &AppState,
-    principal: Principal,
-    group_id: i64,
-) -> Result<(), ApiError> {
-    if let ReadAccess::SelfOnly(me) = read_access(state, principal).await? {
-        let member = state
-            .db
-            .groups()
-            .get_user_groups(me.id, None)
-            .await?
-            .iter()
-            .any(|g| g.id == group_id);
-        if !member {
-            return Err(forbidden_directory());
-        }
-    }
-    Ok(())
 }
 
 async fn get_group(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    GroupsRead(principal): GroupsRead,
+    Caller(access): Caller,
 ) -> Result<Json<GroupResponse>, ApiError> {
-    ensure_group_visible(&state, principal, group_id).await?;
-    let group = state
+    require(&state, &access, Action::ReadGroup(group_id)).await?;
+    Ok(Json(find_group(&state, group_id).await?.into()))
+}
+
+async fn find_group(state: &AppState, group_id: i64) -> Result<Group, ApiError> {
+    state
         .db
         .groups()
         .get_by_id(group_id, None)
         .await?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Group not found"))?;
-    Ok(Json(group.into()))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Group not found"))
 }
 
 async fn update_group(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
     Json(body): Json<GroupPatch>,
 ) -> Result<Json<GroupResponse>, ApiError> {
+    require(&state, &access, Action::WriteGroup(group_id)).await?;
+    if body.is_admin.is_some() {
+        let current = find_group(&state, group_id).await?;
+        if body.is_admin != Some(current.is_admin) {
+            require(&state, &access, Action::Administer).await?;
+        }
+    }
     let updated = state
         .db
         .groups()
@@ -638,8 +685,9 @@ async fn update_group(
 async fn delete_group(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::WriteGroup(group_id)).await?;
     if !state.db.groups().delete(group_id, None).await? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Group not found"));
     }
@@ -649,18 +697,32 @@ async fn delete_group(
 async fn add_member(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
     Json(body): Json<GroupMember>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    if body.group_id != group_id {
+    require(&state, &access, Action::ManageMembers(group_id)).await?;
+    if body.group_id.is_some_and(|id| id != group_id) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "group_id mismatch"));
     }
-    if !state
-        .db
-        .groups()
-        .add_user(group_id, body.user_id, None)
-        .await?
-    {
+    let user_id = match (body.user_id, body.username) {
+        (Some(id), None) => id,
+        (None, Some(name)) => {
+            state
+                .db
+                .users()
+                .get_by_username(&name, None)
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "User not found"))?
+                .id
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "specify either user_id or username",
+            ))
+        }
+    };
+    if !state.db.groups().add_user(group_id, user_id, None).await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "Already a member"));
     }
     Ok((
@@ -672,8 +734,9 @@ async fn add_member(
 async fn remove_member(
     State(state): State<Arc<AppState>>,
     Path((group_id, user_id)): Path<(i64, Uuid)>,
-    AdminUser(_): AdminUser,
+    Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::ManageMembers(group_id)).await?;
     if !state
         .db
         .groups()
@@ -688,16 +751,150 @@ async fn remove_member(
 async fn list_members(
     State(state): State<Arc<AppState>>,
     Path(group_id): Path<i64>,
-    GroupsRead(principal): GroupsRead,
-) -> Result<Json<Vec<UserResponse>>, ApiError> {
-    ensure_group_visible(&state, principal, group_id).await?;
-    let members = state.db.groups().get_members(group_id, None).await?;
+    Caller(access): Caller,
+) -> Result<Json<Vec<MemberResponse>>, ApiError> {
+    require(&state, &access, Action::ReadGroup(group_id)).await?;
+    let members = state.db.groups().list_memberships(group_id, None).await?;
     let mut out = Vec::with_capacity(members.len());
     for m in members {
-        let admin = state.db.users().is_admin(m.id, None).await?;
-        out.push(UserResponse::from_user(m, admin));
+        let admin = state.db.users().is_admin(m.user.id, None).await?;
+        out.push(MemberResponse {
+            user: UserResponse::from_user(m.user, admin),
+            role: m.role,
+        });
     }
     Ok(Json(out))
+}
+
+/// 役割の変更は manager 自身には許さない。manager が別の manager を任命できると、
+/// 委譲の範囲が広がり続けるため。
+async fn set_member_role(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, user_id)): Path<(i64, Uuid)>,
+    Caller(access): Caller,
+    Json(body): Json<MemberRolePut>,
+) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::WriteGroup(group_id)).await?;
+    if !state
+        .db
+        .groups()
+        .set_role(group_id, user_id, body.role, None)
+        .await?
+    {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Member not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// グループに付与されている権限。含意は展開しない。
+async fn list_group_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(group_id): Path<i64>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<String>>, ApiError> {
+    require(&state, &access, Action::ReadGroup(group_id)).await?;
+    find_group(&state, group_id).await?;
+    Ok(Json(state.db.groups().permissions(group_id, None).await?))
+}
+
+async fn grant_group_permission(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, permission)): Path<(i64, String)>,
+    Caller(access): Caller,
+) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::for_grant(group_id, &permission)).await?;
+    state.db.groups().grant(group_id, &permission, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_group_permission(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, permission)): Path<(i64, String)>,
+    Caller(access): Caller,
+) -> Result<StatusCode, ApiError> {
+    require(&state, &access, Action::for_grant(group_id, &permission)).await?;
+    if !state.db.groups().revoke(group_id, &permission, None).await? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Permission not granted",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 付与できるすべての権限 (システム権限とアプリ権限)。
+async fn list_permissions(
+    State(state): State<Arc<AppState>>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<Permission>>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    Ok(Json(state.db.list_permissions(None).await?))
+}
+
+async fn list_apps(
+    State(state): State<Arc<AppState>>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<App>>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    Ok(Json(state.db.apps().list_all(None).await?))
+}
+
+async fn find_app(state: &AppState, key: &str) -> Result<App, ApiError> {
+    state
+        .db
+        .apps()
+        .get(key, None)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "App not found"))
+}
+
+async fn get_app(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Caller(access): Caller,
+) -> Result<Json<App>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    Ok(Json(find_app(&state, &key).await?))
+}
+
+async fn put_app(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    AdminUser(_): AdminUser,
+    Json(body): Json<AppPut>,
+) -> Result<Json<App>, ApiError> {
+    Ok(Json(state.db.apps().put(&key, &body.description, None).await?))
+}
+
+async fn delete_app(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    AdminUser(_): AdminUser,
+) -> Result<StatusCode, ApiError> {
+    if !state.db.apps().delete(&key, None).await? {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "App not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_app_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<Permission>>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    find_app(&state, &key).await?;
+    Ok(Json(state.db.apps().permissions(&key, None).await?))
+}
+
+async fn set_app_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    AdminUser(_): AdminUser,
+    Json(body): Json<Vec<Permission>>,
+) -> Result<StatusCode, ApiError> {
+    state.db.apps().set_permissions(&key, &body, None).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn create_service_client(

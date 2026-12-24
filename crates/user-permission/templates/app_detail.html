@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}{{ app.key }}{% endblock %}
+{% block content %}
+<div class="space-y-4">
+  <a href="{{ prefix }}/apps" class="text-sm text-blue-600 hover:underline">← アプリ一覧</a>
+
+  <div class="bg-white p-6 rounded shadow">
+    <h2 class="font-semibold mb-4 font-mono">{{ app.key }}</h2>
+    <form method="post" action="{{ prefix }}/apps/{{ app.key }}" class="space-y-3">
+      <label class="block">
+        <span class="text-sm">説明</span>
+        <input name="description" value="{{ app.description }}" class="w-full border rounded px-2 py-1">
+      </label>
+      <button class="bg-blue-600 text-white px-3 py-1 rounded hover:bg-blue-700">更新</button>
+    </form>
+  </div>
+
+  <div class="bg-white p-6 rounded shadow">
+    <h2 class="font-semibold mb-1">権限を追加</h2>
+    <p class="text-sm text-slate-500 mb-3">既にある名前を指定すると説明を更新します。付与は各グループの詳細画面で行います。</p>
+    {% if let Some(err) = error %}<p class="text-red-600 text-sm mb-3">{{ err }}</p>{% endif %}
+    <form method="post" action="{{ prefix }}/apps/{{ app.key }}/permissions" class="flex flex-wrap gap-2 items-center">
+      <span class="font-mono text-sm">{{ app.key }}/</span>
+      <input name="name" placeholder="page.edit" aria-label="権限名" required class="border rounded px-2 py-1 font-mono">
+      <input name="description" placeholder="説明" class="border rounded px-2 py-1 flex-1 min-w-0">
+      <button class="bg-green-600 text-white px-3 py-1 rounded hover:bg-green-700">追加</button>
+    </form>
+  </div>
+
+  <div class="bg-white rounded shadow overflow-hidden">
+    <h2 class="font-semibold p-4 border-b">権限一覧</h2>
+    {% if permissions.is_empty() %}
+    <p class="text-sm text-slate-500 p-4">登録されている権限はありません。</p>
+    {% else %}
+    <table class="w-full text-sm">
+      <thead class="bg-slate-100 text-left">
+        <tr>
+          <th class="px-3 py-2">権限</th>
+          <th class="px-3 py-2">説明</th>
+          <th class="px-3 py-2 text-right">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in permissions %}
+        <tr class="border-t">
+          <td class="px-3 py-2 font-mono">{{ p.name }}</td>
+          <td class="px-3 py-2 text-slate-600">{{ p.description }}</td>
+          <td class="px-3 py-2 text-right">
+            <button class="text-red-600 hover:underline"
+              hx-delete="{{ prefix }}/apps/{{ app.key }}/permissions/{{ p.name }}"
+              hx-target="closest tr"
+              hx-swap="outerHTML"
+              hx-confirm="{{ p.name }} を削除しますか？">削除</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

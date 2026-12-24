@@ -15,8 +15,10 @@
     </label>
     <button class="w-full bg-blue-600 text-white py-1.5 rounded hover:bg-blue-700">ログイン</button>
   </form>
+  {% if registration_open %}
   <p class="text-sm mt-4 text-center">
     アカウントがない場合は<a href="{{ prefix }}/register" class="text-blue-600">登録</a>
   </p>
+  {% endif %}
 </div>
 {% endblock %}

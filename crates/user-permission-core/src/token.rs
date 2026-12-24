@@ -113,7 +113,7 @@ impl TokenManager {
     /// carries `kind: "service"`, a non-numeric `sub` of `service:<client_id>`
     /// (so it can never be resolved to a `User`), and a space-separated `scope`
     /// claim. It is signed with the same master key but grants only the listed
-    /// read scopes — never `is_admin`.
+    /// read scopes.
     pub fn create_service_token(
         &self,
         client_id: &str,
@@ -191,12 +191,12 @@ mod tests {
     fn extra_claims_included() {
         let mgr = TokenManager::new("k", Algorithm::HS256);
         let mut extra = Map::new();
-        extra.insert("is_admin".into(), Value::Bool(true));
+        extra.insert("ver".into(), Value::Number(3.into()));
         let token = mgr
             .create_token(uuid::Uuid::now_v7(), "alice", Duration::from_secs(60), Some(&extra))
             .unwrap();
         let claims = mgr.verify_token(&token).unwrap();
-        assert_eq!(claims["is_admin"], Value::Bool(true));
+        assert_eq!(claims["ver"], Value::Number(3.into()));
     }
 
     #[test]

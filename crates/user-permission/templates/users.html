@@ -2,6 +2,7 @@
 {% block title %}ユーザー{% endblock %}
 {% block content %}
 <div class="space-y-4">
+  {% if can_create %}
   <div class="bg-white p-4 rounded shadow">
     <h2 class="font-semibold mb-3">新規ユーザー作成</h2>
     <form hx-post="{{ prefix }}/users"
@@ -16,6 +17,7 @@
     </form>
     <div id="user-create-error" class="text-red-600 text-sm mt-2"></div>
   </div>
+  {% endif %}
 
   <div class="bg-white rounded shadow overflow-hidden">
     <table class="w-full text-sm">
@@ -30,7 +32,7 @@
         </tr>
       </thead>
       <tbody id="users-rows">
-        {% for u in users %}{% include "user_row.html" %}{% endfor %}
+        {% for row in rows %}{% include "user_row.html" %}{% endfor %}
       </tbody>
     </table>
   </div>

@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use user_permission_core::{
-    Database, GroupUpdate, PasswordPolicy, Principal, UserUpdate, SCOPE_USERS_READ,
+    Database, Error, GroupRole, GroupUpdate, PasswordPolicy, Principal, UserUpdate, PERM_ADMIN,
+    SCOPE_USERS_READ,
 };
 
 async fn open_test_db() -> (Database, tempfile::TempDir) {
@@ -24,6 +25,17 @@ async fn open_test_db_with_policy(policy: PasswordPolicy) -> (Database, tempfile
     (db, dir)
 }
 
+/// 最初のユーザーは管理者になり、最後の管理者は無効化も削除もできない。対象を
+/// 自由に変更できる一般ユーザーにするため、先に別の管理者を作っておく。
+async fn open_test_db_with_admin() -> (Database, tempfile::TempDir) {
+    let (db, dir) = open_test_db().await;
+    db.users()
+        .create("root", "pw-123456", "Root", None)
+        .await
+        .unwrap();
+    (db, dir)
+}
+
 #[tokio::test]
 async fn first_user_auto_admin() {
     let (db, _dir) = open_test_db().await;
@@ -40,7 +52,7 @@ async fn first_user_auto_admin() {
 
 #[tokio::test]
 async fn user_crud() {
-    let (db, _dir) = open_test_db().await;
+    let (db, _dir) = open_test_db_with_admin().await;
     let alice = db
         .users()
         .create("alice", "pw-123456", "Alice", None)
@@ -77,7 +89,7 @@ async fn user_crud() {
     assert_eq!(updated.display_name, "Alice Smith");
 
     let users = db.users().list_all(None).await.unwrap();
-    assert_eq!(users.len(), 1);
+    assert_eq!(users.len(), 2);
 
     let deleted = db.users().delete(alice.id, None).await.unwrap();
     assert!(deleted);
@@ -278,7 +290,7 @@ async fn password_change_revokes_existing_token() {
 
 #[tokio::test]
 async fn deactivation_revokes_token_even_after_reactivation() {
-    let (db, _dir) = open_test_db().await;
+    let (db, _dir) = open_test_db_with_admin().await;
     let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
     let token = db
         .login("alice", "pw-123456", Duration::from_secs(60))
@@ -428,7 +440,7 @@ async fn legacy_db_missing_is_admin_column() {
     .unwrap();
     conn.close().await;
 
-    // Now open with the new version: the ALTER should add is_admin.
+    // Now open with the new version.
     let secret = dir.path().join("secret.key");
     let db = Database::open_local(&db_path, Some(&secret)).await.unwrap();
     let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
@@ -661,7 +673,7 @@ async fn local_login_service_and_resolve_principal_classifies_service_token() {
 
 #[tokio::test]
 async fn local_resolve_principal_rejects_inactive_user() {
-    let (db, _dir) = open_test_db().await;
+    let (db, _dir) = open_test_db_with_admin().await;
     let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
     let token = db
         .login("alice", "pw-123456", Duration::from_secs(60))
@@ -688,4 +700,166 @@ async fn local_resolve_principal_rejects_inactive_user() {
         .await
         .unwrap();
     assert!(db.resolve_principal(&token).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn last_active_admin_is_protected() {
+    let (db, _dir) = open_test_db().await;
+    let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap(); // admin
+    let bob = db.users().create("bob", "pw-123456", "", None).await.unwrap();
+    let deactivate = || UserUpdate {
+        is_active: Some(false),
+        ..Default::default()
+    };
+    let is_last_admin = |r: Result<(), Error>| matches!(r, Err(Error::LastAdmin));
+
+    assert!(is_last_admin(db.users().set_admin(alice.id, false, None).await.map(drop)));
+
+    // 無効化された管理者は「残っている管理者」に数えない。
+    db.users().set_admin(bob.id, true, None).await.unwrap();
+    db.users().update(bob.id, deactivate(), None).await.unwrap();
+    assert!(is_last_admin(db.users().update(alice.id, deactivate(), None).await.map(drop)));
+    assert!(is_last_admin(db.users().delete(alice.id, None).await.map(drop)));
+    assert!(db.users().get_by_id(alice.id, None).await.unwrap().unwrap().is_active);
+
+    // 管理者数に影響しない変更は妨げない。
+    assert!(db.users().delete(bob.id, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn concurrent_demotions_leave_one_admin() {
+    let (db, _dir) = open_test_db().await;
+    let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
+    let bob = db.users().create("bob", "pw-123456", "", None).await.unwrap();
+    db.users().set_admin(bob.id, true, None).await.unwrap();
+
+    let (users_a, users_b) = (db.users(), db.users());
+    let (a, b) = tokio::join!(
+        users_a.set_admin(alice.id, false, None),
+        users_b.set_admin(bob.id, false, None),
+    );
+    assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(), 1);
+}
+
+#[tokio::test]
+async fn is_admin_column_is_migrated_to_admin_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("v05.db");
+    // v0.5 のスキーマ。
+    let conn = sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=rwc", db_path.display()))
+        .await
+        .unwrap();
+    let (alice, bob) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+    for sql in [
+        "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, username TEXT NOT NULL UNIQUE, \
+         password_hash TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT '', \
+         is_active INTEGER NOT NULL DEFAULT 1, token_version INTEGER NOT NULL DEFAULT 0, \
+         created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+         updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+            .to_string(),
+        "CREATE TABLE groups (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, \
+         description TEXT NOT NULL DEFAULT '', is_admin INTEGER NOT NULL DEFAULT 0, \
+         created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+         updated_at TEXT NOT NULL DEFAULT (datetime('now')))"
+            .to_string(),
+        "CREATE TABLE user_groups (user_id TEXT NOT NULL, group_id INTEGER NOT NULL, \
+         joined_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (user_id, group_id), \
+         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE, \
+         FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE)"
+            .to_string(),
+        format!(
+            "INSERT INTO users (id, username, password_hash) \
+             VALUES ('{alice}', 'alice', 'h'), ('{bob}', 'bob', 'h')"
+        ),
+        "INSERT INTO groups (name, is_admin) VALUES ('root', 1), ('editors', 0)".to_string(),
+        format!("INSERT INTO user_groups (user_id, group_id) VALUES ('{alice}', 1), ('{bob}', 2)"),
+    ] {
+        sqlx::query(&sql).execute(&conn).await.unwrap();
+    }
+    conn.close().await;
+
+    for _ in 0..2 {
+        // 2 回目は移行済みの DB を開き直しても結果が変わらないことの確認。
+        let db = Database::open_local(&db_path, None::<&str>).await.unwrap();
+        assert!(db.users().is_admin(alice, None).await.unwrap());
+        assert!(!db.users().is_admin(bob, None).await.unwrap());
+        assert_eq!(db.groups().permissions(1, None).await.unwrap(), [PERM_ADMIN]);
+        assert!(db.groups().permissions(2, None).await.unwrap().is_empty());
+        assert_eq!(db.groups().role_of(2, bob, None).await.unwrap(), Some(GroupRole::Member));
+        db.close().await.unwrap();
+    }
+    let backup = dir.path().join("v05.db.pre-permissions.bak");
+    let first = std::fs::read(&backup).unwrap();
+
+    // 旧バージョンは移行済みの DB も開け、列を足し直してしまう。もう一度移行しても
+    // 権限と最初のバックアップは失われない。
+    let conn = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE groups ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        .execute(&conn)
+        .await
+        .unwrap();
+    conn.close().await;
+    let db = Database::open_local(&db_path, None::<&str>).await.unwrap();
+    assert!(db.users().is_admin(alice, None).await.unwrap());
+    assert_eq!(std::fs::read(&backup).unwrap(), first);
+    assert!(dir.path().join("v05.db.pre-permissions.bak.2").exists());
+}
+
+#[tokio::test]
+async fn bootstrap_recovers_a_database_without_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let db = Database::open_local(&db_path, Some(dir.path().join("secret.key"))).await.unwrap();
+    let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
+    let bob = db.users().create("bob", "pw-123456", "", None).await.unwrap();
+    // 旧バージョンは管理者を全員失えた。alice のいる `admin` グループだけが残る。
+    let conn = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM group_permissions").execute(&conn).await.unwrap();
+    conn.close().await;
+    assert!(db.needs_admin_bootstrap().await.unwrap());
+
+    // 既存ユーザーの昇格にはパスワードを使わない。
+    let promoted = db.bootstrap_admin_if_needed("bob", "", "").await.unwrap().unwrap();
+    assert_eq!(promoted.id, bob.id);
+    assert!(db.users().is_admin(bob.id, None).await.unwrap());
+    assert!(db.login("bob", "pw-123456", Duration::from_secs(60)).await.unwrap().is_some());
+    // 残っていた `admin` グループのメンバーまで管理者にはしない。
+    assert!(!db.users().is_admin(alice.id, None).await.unwrap());
+}
+
+#[tokio::test]
+async fn revoking_admin_permission_respects_the_last_admin() {
+    let (db, _dir) = open_test_db().await;
+    db.users().create("alice", "pw-123456", "", None).await.unwrap();
+    let admin_group = db.groups().list_admin_groups(None).await.unwrap().remove(0);
+    assert!(matches!(
+        db.groups().revoke(admin_group.id, PERM_ADMIN, None).await,
+        Err(Error::LastAdmin)
+    ));
+    assert!(matches!(
+        db.groups().grant(admin_group.id, "no-such-permission", None).await,
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn relay_reports_servers_without_permission_support() {
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+    // 権限に未対応の旧サーバーは `permissions` を返さない。
+    let server = MockServer::start().await;
+    Mock::given(matchers::path("/introspect"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "server_id": "s1",
+            "principal": {"kind": "service", "client_id": "svc_1", "scopes": ["users:read"]},
+        })))
+        .mount(&server)
+        .await;
+    let relay = Database::open_relay(server.uri()).unwrap();
+    assert!(relay.resolve_principal("t").await.unwrap().is_some());
+    assert!(matches!(relay.resolve_access("t").await, Err(Error::Relay { .. })));
 }
