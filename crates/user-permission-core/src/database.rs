@@ -516,8 +516,13 @@ async fn backup_database(
     label: &str,
     subject: &str,
 ) -> Result<PathBuf> {
-    let backup = db_path.with_extension(format!("db.{label}.bak"));
-    let _ = std::fs::remove_file(&backup);
+    // 旧バージョンで開き直した後の再移行などで、最初のバックアップを上書きしない。
+    let mut backup = db_path.with_extension(format!("db.{label}.bak"));
+    let mut suffix = 1;
+    while backup.exists() {
+        suffix += 1;
+        backup = db_path.with_extension(format!("db.{label}.bak.{suffix}"));
+    }
     sqlx::query("VACUUM INTO ?")
         .bind(backup.to_string_lossy().to_string())
         .execute(pool)

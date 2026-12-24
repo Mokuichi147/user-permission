@@ -558,10 +558,24 @@ impl UserManager {
     }
 }
 
+/// `admin` 権限を持つグループを新しく作る。
+///
+/// `admin` という名前の別のグループが既にある場合は、そのメンバーまで管理者に
+/// してしまわないように、権限を足さず別名 (`admin-2` など) で作る。
 async fn create_admin_group(conn: &mut SqliteConnection) -> Result<i64> {
+    let mut name = "admin".to_string();
+    let mut suffix = 1;
+    while sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM groups WHERE name = ?)")
+        .bind(&name)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        suffix += 1;
+        name = format!("admin-{suffix}");
+    }
     let id: i64 =
         sqlx::query_scalar("INSERT INTO groups (name, description) VALUES (?, ?) RETURNING id")
-            .bind("admin")
+            .bind(name)
             .bind("UserPermission 管理者")
             .fetch_one(&mut *conn)
             .await?;

@@ -788,7 +788,47 @@ async fn is_admin_column_is_migrated_to_admin_permission() {
         assert_eq!(db.groups().role_of(2, bob, None).await.unwrap(), Some(GroupRole::Member));
         db.close().await.unwrap();
     }
-    assert!(dir.path().join("v05.db.pre-permissions.bak").exists());
+    let backup = dir.path().join("v05.db.pre-permissions.bak");
+    let first = std::fs::read(&backup).unwrap();
+
+    // 旧バージョンは移行済みの DB も開け、列を足し直してしまう。もう一度移行しても
+    // 権限と最初のバックアップは失われない。
+    let conn = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE groups ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        .execute(&conn)
+        .await
+        .unwrap();
+    conn.close().await;
+    let db = Database::open_local(&db_path, None::<&str>).await.unwrap();
+    assert!(db.users().is_admin(alice, None).await.unwrap());
+    assert_eq!(std::fs::read(&backup).unwrap(), first);
+    assert!(dir.path().join("v05.db.pre-permissions.bak.2").exists());
+}
+
+#[tokio::test]
+async fn bootstrap_recovers_a_database_without_admins() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let db = Database::open_local(&db_path, Some(dir.path().join("secret.key"))).await.unwrap();
+    let alice = db.users().create("alice", "pw-123456", "", None).await.unwrap();
+    let bob = db.users().create("bob", "pw-123456", "", None).await.unwrap();
+    // 旧バージョンは管理者を全員失えた。alice のいる `admin` グループだけが残る。
+    let conn = sqlx::SqlitePool::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM group_permissions").execute(&conn).await.unwrap();
+    conn.close().await;
+    assert!(db.needs_admin_bootstrap().await.unwrap());
+
+    // 既存ユーザーの昇格にはパスワードを使わない。
+    let promoted = db.bootstrap_admin_if_needed("bob", "", "").await.unwrap().unwrap();
+    assert_eq!(promoted.id, bob.id);
+    assert!(db.users().is_admin(bob.id, None).await.unwrap());
+    assert!(db.login("bob", "pw-123456", Duration::from_secs(60)).await.unwrap().is_some());
+    // 残っていた `admin` グループのメンバーまで管理者にはしない。
+    assert!(!db.users().is_admin(alice.id, None).await.unwrap());
 }
 
 #[tokio::test]
