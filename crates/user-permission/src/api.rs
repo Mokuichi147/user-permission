@@ -432,8 +432,19 @@ async fn me(
 
 async fn create_user(
     State(state): State<Arc<AppState>>,
+    caller: Option<Caller>,
     Json(body): Json<UserCreate>,
 ) -> Result<(StatusCode, Json<UserResponse>), ApiError> {
+    let authorized = match &caller {
+        Some(Caller(access)) => state.db.authorize(access, Action::CreateUser).await?,
+        None => false,
+    };
+    if !authorized && !state.registration_open().await? {
+        return Err(match caller {
+            Some(_) => forbidden(),
+            None => ApiError::unauthorized("self-registration is disabled; log in first"),
+        });
+    }
     let user = state
         .db
         .users()

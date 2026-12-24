@@ -376,6 +376,18 @@ impl Database {
         }
     }
 
+    /// 有効な管理者がまだ 1 人もいないか。リレーでは中央サーバーが管理者を
+    /// 用意するため、常に `false`。
+    pub async fn needs_admin_bootstrap(&self) -> Result<bool> {
+        match &*self.backend {
+            Backend::Local(local) => {
+                let mut conn = local.pool.acquire().await?;
+                Ok(!active_admin_exists(&mut conn).await?)
+            }
+            Backend::Relay(_) => Ok(false),
+        }
+    }
+
     /// Ensure an admin user exists (local backend only).
     ///
     /// If any active admin already exists, this is a no-op returning `Ok(None)`.
@@ -389,16 +401,9 @@ impl Database {
         password: &str,
         display_name: &str,
     ) -> Result<Option<User>> {
-        let local = match &*self.backend {
-            Backend::Local(local) => local,
-            Backend::Relay(_) => return Ok(None),
-        };
-
-        let mut conn = local.pool.acquire().await?;
-        if active_admin_exists(&mut conn).await? {
+        if !self.needs_admin_bootstrap().await? {
             return Ok(None);
         }
-        drop(conn);
 
         let users = self.users();
         let user = match users.get_by_username(username, None).await? {

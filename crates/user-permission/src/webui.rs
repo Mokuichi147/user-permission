@@ -64,6 +64,7 @@ struct LoginTemplate<'a> {
     prefix: &'a str,
     user: Option<&'a UserView>,
     is_admin: bool,
+    registration_open: bool,
     error: Option<&'a str>,
 }
 
@@ -379,6 +380,7 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         prefix: &prefix,
         user: None,
         is_admin: false,
+        registration_open: state.registration_open().await.unwrap_or(false),
         error: None,
     })
 }
@@ -400,6 +402,7 @@ async fn login_submit(State(state): State<Arc<AppState>>, Form(form): Form<Login
                 prefix: &prefix,
                 user: None,
                 is_admin: false,
+                registration_open: state.registration_open().await.unwrap_or(false),
                 error: Some("ログイン試行が多すぎます。しばらく待ってから再試行してください"),
             },
             StatusCode::TOO_MANY_REQUESTS,
@@ -432,6 +435,7 @@ async fn login_submit(State(state): State<Arc<AppState>>, Form(form): Form<Login
                     prefix: &prefix,
                     user: None,
                     is_admin: false,
+                    registration_open: state.registration_open().await.unwrap_or(false),
                     error: Some("ユーザー名またはパスワードが間違っています"),
                 },
                 StatusCode::OK,
@@ -465,6 +469,9 @@ async fn register_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if current_user(&state, &headers).await.is_some() {
         return redirect_to(&format!("{prefix}/"));
     }
+    if !state.registration_open().await.unwrap_or(false) {
+        return redirect_to(&format!("{prefix}/login"));
+    }
     render(RegisterTemplate {
         prefix: &prefix,
         user: None,
@@ -488,6 +495,9 @@ async fn register_submit(
     Form(form): Form<RegisterForm>,
 ) -> Response {
     let prefix = prefix(&state).to_string();
+    if !state.registration_open().await.unwrap_or(false) {
+        return (StatusCode::FORBIDDEN, "ユーザー登録は受け付けていません").into_response();
+    }
     let expires = state.config.webui_token_expires;
     if let Err(err) = state
         .db
