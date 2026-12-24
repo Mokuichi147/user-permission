@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block title %}アプリ{% endblock %}
+{% block content %}
+<div class="space-y-4">
+  <div class="bg-white p-4 rounded shadow">
+    <h2 class="font-semibold mb-1">アプリを登録</h2>
+    <p class="text-sm text-slate-500 mb-3">キーは権限名の先頭に付きます（例: <span class="font-mono">wiki</span> → <span class="font-mono">wiki/page.edit</span>）。後から変更できません。</p>
+    {% if let Some(err) = error %}<p class="text-red-600 text-sm mb-3">{{ err }}</p>{% endif %}
+    <form method="post" action="{{ prefix }}/apps" class="flex flex-wrap gap-2">
+      <input name="key" placeholder="キー（英小文字・数字）" required pattern="[a-z0-9][a-z0-9_.:\-]*" class="border rounded px-2 py-1 font-mono">
+      <input name="description" placeholder="説明" class="border rounded px-2 py-1 flex-1 min-w-0">
+      <button class="bg-green-600 text-white px-3 py-1 rounded hover:bg-green-700">登録</button>
+    </form>
+  </div>
+
+  <div class="bg-white rounded shadow overflow-hidden">
+    {% if apps.is_empty() %}
+    <p class="text-sm text-slate-500 p-4">登録されているアプリはありません。</p>
+    {% else %}
+    <table class="w-full text-sm">
+      <thead class="bg-slate-100 text-left">
+        <tr>
+          <th class="px-3 py-2">キー</th>
+          <th class="px-3 py-2">説明</th>
+          <th class="px-3 py-2 text-right">操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for app in apps %}
+        <tr class="border-t">
+          <td class="px-3 py-2 font-mono"><a href="{{ prefix }}/apps/{{ app.key }}" class="text-blue-700 hover:underline">{{ app.key }}</a></td>
+          <td class="px-3 py-2 text-slate-600">{{ app.description }}</td>
+          <td class="px-3 py-2 text-right whitespace-nowrap">
+            <a href="{{ prefix }}/apps/{{ app.key }}" class="text-blue-600 hover:underline">詳細</a>
+            <button class="text-red-600 hover:underline ml-2"
+              hx-delete="{{ prefix }}/apps/{{ app.key }}"
+              hx-target="closest tr"
+              hx-swap="outerHTML"
+              hx-confirm="アプリ「{{ app.key }}」を削除しますか？ このアプリの権限はすべてのグループから剥奪されます。">削除</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

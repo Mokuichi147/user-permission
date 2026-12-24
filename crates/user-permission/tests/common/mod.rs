@@ -107,6 +107,11 @@ impl TestServer {
         Self::page_response(req, token).await
     }
 
+    pub async fn page_delete(&self, path: &str, token: Option<&str>) -> (u16, String) {
+        let req = self.http.delete(format!("{}/ui{path}", self.base));
+        Self::page_response(req, token).await
+    }
+
     async fn page_response(req: reqwest::RequestBuilder, token: Option<&str>) -> (u16, String) {
         let req = match token {
             Some(t) => req.header("cookie", format!("up_token={t}")),

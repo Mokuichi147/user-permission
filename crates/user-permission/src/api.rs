@@ -6,7 +6,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use user_permission_core::{
-    is_system_permission, Action, App, Group, GroupRole, GroupUpdate, Permission, PermissionSet,
+    Action, App, Group, GroupRole, GroupUpdate, Permission, PermissionSet,
     Principal, User, UserUpdate, PERM_ADMIN,
 };
 use uuid::Uuid;
@@ -797,21 +797,12 @@ async fn list_group_permissions(
     Ok(Json(state.db.groups().permissions(group_id, None).await?))
 }
 
-/// 権限の付与・剥奪に必要な操作。システム権限は `admin` だけが扱える。
-fn grant_action(group_id: i64, permission: &str) -> Action {
-    if is_system_permission(permission) {
-        Action::Administer
-    } else {
-        Action::WriteGroup(group_id)
-    }
-}
-
 async fn grant_group_permission(
     State(state): State<Arc<AppState>>,
     Path((group_id, permission)): Path<(i64, String)>,
     Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
-    require(&state, &access, grant_action(group_id, &permission)).await?;
+    require(&state, &access, Action::for_grant(group_id, &permission)).await?;
     state.db.groups().grant(group_id, &permission, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -821,7 +812,7 @@ async fn revoke_group_permission(
     Path((group_id, permission)): Path<(i64, String)>,
     Caller(access): Caller,
 ) -> Result<StatusCode, ApiError> {
-    require(&state, &access, grant_action(group_id, &permission)).await?;
+    require(&state, &access, Action::for_grant(group_id, &permission)).await?;
     if !state.db.groups().revoke(group_id, &permission, None).await? {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,

@@ -69,6 +69,18 @@ pub enum Action {
     Administer,
 }
 
+impl Action {
+    /// `permission` をグループへ付与・剥奪するのに必要な操作。システム権限は
+    /// `admin` だけが扱える。
+    pub fn for_grant(group_id: i64, permission: &str) -> Self {
+        if is_system_permission(permission) {
+            Action::Administer
+        } else {
+            Action::WriteGroup(group_id)
+        }
+    }
+}
+
 impl Database {
     /// トークンを検証し、呼び出し元とその権限を返す。無効・期限切れなら
     /// `Ok(None)`。

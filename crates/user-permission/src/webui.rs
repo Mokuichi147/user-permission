@@ -1,7 +1,8 @@
 //! HTMX + Tailwind WebUI ported from the legacy `webui.py`.
 //!
-//! Layout: 12 askama templates live under `crates/user-permission/templates/`,
-//! 24 handlers below cover the same routes the FastAPI version provided.
+//! Askama templates live under `crates/user-permission/templates/`. Handlers ask
+//! the core policy (via `denied` / `allowed`) both to gate each operation and to
+//! decide which controls to show.
 
 use std::sync::Arc;
 
@@ -14,7 +15,8 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 use serde::Deserialize;
 use user_permission_core::{
-    Access, Action, Error, Group, GroupUpdate, Principal, User, UserUpdate,
+    is_system_permission, Access, Action, App, Error, Group, GroupRole, GroupUpdate, Membership,
+    Permission, PermissionSet, Principal, User, UserUpdate,
 };
 use uuid::Uuid;
 
@@ -22,6 +24,8 @@ use crate::state::AppState;
 
 const COOKIE_NAME: &str = "up_token";
 const LAST_ADMIN_MESSAGE: &str = "有効な管理者がいなくなるため、この操作はできません";
+const STILL_GRANTED_MESSAGE: &str =
+    "グループまたはサービスクライアントに付与されています。先に剥奪してください";
 const HX_REQUEST: HeaderName = HeaderName::from_static("hx-request");
 const HX_REDIRECT: HeaderName = HeaderName::from_static("hx-redirect");
 
@@ -52,6 +56,26 @@ impl UserView {
             is_admin,
         }
     }
+}
+
+/// ユーザー一覧の 1 行。`can_write` は閲覧者がこのユーザーを変更できるか。
+struct UserRow {
+    user: UserView,
+    can_write: bool,
+}
+
+/// グループ一覧の 1 行。
+struct GroupRow {
+    group: Group,
+    can_write: bool,
+}
+
+/// グループ詳細の権限 1 行。
+struct PermissionRow {
+    name: String,
+    description: String,
+    granted: bool,
+    can_change: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -96,7 +120,8 @@ struct UsersTemplate<'a> {
     prefix: &'a str,
     user: Option<&'a UserView>,
     is_admin: bool,
-    users: &'a [UserView],
+    can_create: bool,
+    rows: &'a [UserRow],
     current_user_id: Uuid,
 }
 
@@ -104,7 +129,7 @@ struct UsersTemplate<'a> {
 #[template(path = "user_row.html")]
 struct UserRowTemplate<'a> {
     prefix: &'a str,
-    u: &'a UserView,
+    row: &'a UserRow,
     current_user_id: Uuid,
     is_admin: bool,
 }
@@ -116,6 +141,7 @@ struct MeTemplate<'a> {
     user: Option<&'a UserView>,
     is_admin: bool,
     my_groups: &'a [Group],
+    permissions: &'a PermissionSet,
     profile_success: bool,
     profile_error: Option<&'a str>,
     password_success: bool,
@@ -143,15 +169,15 @@ struct GroupsTemplate<'a> {
     prefix: &'a str,
     user: Option<&'a UserView>,
     is_admin: bool,
-    groups: &'a [Group],
+    can_create: bool,
+    rows: &'a [GroupRow],
 }
 
 #[derive(Template)]
 #[template(path = "group_row.html")]
 struct GroupRowTemplate<'a> {
     prefix: &'a str,
-    g: &'a Group,
-    is_admin: bool,
+    row: &'a GroupRow,
 }
 
 #[derive(Template)]
@@ -161,8 +187,15 @@ struct GroupDetailTemplate<'a> {
     user: Option<&'a UserView>,
     is_admin: bool,
     group: &'a Group,
-    members: &'a [User],
+    /// グループの変更・削除と、メンバーの役割変更ができる。
+    can_write: bool,
+    /// メンバーの追加・削除ができる。
+    can_manage_members: bool,
+    /// 全ユーザーを閲覧できる。できなければ、追加するユーザーは名前で指定する。
+    can_list_users: bool,
+    members: &'a [Membership],
     non_members: &'a [User],
+    permissions: &'a [PermissionRow],
     update_success: bool,
     update_error: Option<&'a str>,
 }
@@ -171,9 +204,39 @@ struct GroupDetailTemplate<'a> {
 #[template(path = "member_row.html")]
 struct MemberRowTemplate<'a> {
     prefix: &'a str,
-    u: &'a User,
+    m: &'a Membership,
     group: &'a Group,
+    can_write: bool,
+    can_manage_members: bool,
+}
+
+#[derive(Template)]
+#[template(path = "permission_row.html")]
+struct PermissionRowTemplate<'a> {
+    prefix: &'a str,
+    group: &'a Group,
+    p: &'a PermissionRow,
+}
+
+#[derive(Template)]
+#[template(path = "apps.html")]
+struct AppsTemplate<'a> {
+    prefix: &'a str,
+    user: Option<&'a UserView>,
     is_admin: bool,
+    apps: &'a [App],
+    error: Option<&'a str>,
+}
+
+#[derive(Template)]
+#[template(path = "app_detail.html")]
+struct AppDetailTemplate<'a> {
+    prefix: &'a str,
+    user: Option<&'a UserView>,
+    is_admin: bool,
+    app: &'a App,
+    permissions: &'a [Permission],
+    error: Option<&'a str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +321,14 @@ fn redirect_to(target: &str) -> Response {
         .into_response()
 }
 
+/// HTMX にページ全体の遷移をさせる。
+fn hx_redirect(target: &str) -> Response {
+    match HeaderValue::from_str(target) {
+        Ok(value) => (StatusCode::OK, [(HX_REDIRECT, value)]).into_response(),
+        Err(_) => server_error_response(),
+    }
+}
+
 fn redirect_to_login(prefix: &str, htmx: bool) -> Response {
     let target = format!("{prefix}/login");
     if htmx {
@@ -301,10 +372,16 @@ async fn denied(state: &AppState, session: &Session, action: Action) -> Option<R
     }
 }
 
+async fn allowed(state: &AppState, session: &Session, action: Action) -> bool {
+    denied(state, session, action).await.is_none()
+}
+
 /// 変更系の操作が失敗したときの応答。`fallback` は想定外のエラーの文言。
 fn mutation_error(err: &Error, fallback: &'static str) -> Response {
     match err {
         Error::LastAdmin => (StatusCode::CONFLICT, LAST_ADMIN_MESSAGE).into_response(),
+        Error::NotFound => (StatusCode::NOT_FOUND, "対象が見つかりません").into_response(),
+        Error::Conflict(_) => (StatusCode::CONFLICT, STILL_GRANTED_MESSAGE).into_response(),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, fallback).into_response(),
     }
 }
@@ -364,6 +441,24 @@ pub fn router(prefix: &str) -> Router<Arc<AppState>> {
         .route(
             &join("groups/:group_id/members/:user_id"),
             delete(group_remove_member),
+        )
+        .route(
+            &join("groups/:group_id/members/:user_id/role"),
+            post(group_set_role),
+        )
+        .route(
+            &join("groups/:group_id/permissions"),
+            post(group_set_permission),
+        )
+        .route(&join("apps"), get(apps_page).post(apps_create))
+        .route(
+            &join("apps/:key"),
+            get(app_detail).post(app_update).delete(app_delete),
+        )
+        .route(&join("apps/:key/permissions"), post(app_add_permission))
+        .route(
+            &join("apps/:key/permissions/*name"),
+            delete(app_remove_permission),
         )
 }
 
@@ -596,6 +691,7 @@ async fn me_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
         user: Some(&session.user),
         is_admin: session.user.is_admin,
         my_groups: &my_groups,
+        permissions: &session.access.permissions,
         profile_success: false,
         profile_error: None,
         password_success: false,
@@ -646,6 +742,7 @@ async fn me_update(
                 user: Some(&updated_view),
                 is_admin: session.user.is_admin,
                 my_groups: &my_groups,
+                permissions: &session.access.permissions,
                 profile_success: true,
                 profile_error: None,
                 password_success: false,
@@ -657,6 +754,7 @@ async fn me_update(
             user: Some(&session.user),
             is_admin: session.user.is_admin,
             my_groups: &my_groups,
+            permissions: &session.access.permissions,
             profile_success: false,
             profile_error: Some("そのユーザー名は既に使われています"),
             password_success: false,
@@ -667,6 +765,7 @@ async fn me_update(
             user: Some(&session.user),
             is_admin: session.user.is_admin,
             my_groups: &my_groups,
+            permissions: &session.access.permissions,
             profile_success: false,
             profile_error: Some("更新に失敗しました"),
             password_success: false,
@@ -724,6 +823,7 @@ async fn me_password(
                 user: Some(&session.user),
                 is_admin: session.user.is_admin,
                 my_groups: &my_groups,
+                permissions: &session.access.permissions,
                 profile_success: false,
                 profile_error: None,
                 password_success,
@@ -735,6 +835,7 @@ async fn me_password(
             user: Some(&session.user),
             is_admin: session.user.is_admin,
             my_groups: &my_groups,
+            permissions: &session.access.permissions,
             profile_success: false,
             profile_error: None,
             password_success: false,
@@ -752,6 +853,16 @@ async fn build_user_view(state: &Arc<AppState>, u: User) -> UserView {
     UserView::from_user(u, is_admin)
 }
 
+/// ユーザー一覧の行を作る。操作ボタンは、閲覧者がその相手に実際に行える
+/// ものだけを出す。
+async fn build_user_row(state: &Arc<AppState>, session: &Session, u: User) -> UserRow {
+    let can_write = allowed(state, session, Action::WriteUser(u.id)).await;
+    UserRow {
+        user: build_user_view(state, u).await,
+        can_write,
+    }
+}
+
 async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let prefix = prefix(&state).to_string();
     let Some(session) = current_user(&state, &headers).await else {
@@ -759,22 +870,23 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     };
     // ユーザー一覧はディレクトリ全体の開示になるため管理者専用。
     // 一般ユーザーは自分のプロフィールへ誘導する。
-    if denied(&state, &session, Action::ReadUsers).await.is_some() {
+    if !allowed(&state, &session, Action::ReadUsers).await {
         return redirect_to(&format!("{prefix}/me"));
     }
     let raw = match state.db.users().list_all(None).await {
         Ok(v) => v,
         Err(_) => return server_error_response(),
     };
-    let mut views = Vec::with_capacity(raw.len());
+    let mut rows = Vec::with_capacity(raw.len());
     for u in raw {
-        views.push(build_user_view(&state, u).await);
+        rows.push(build_user_row(&state, &session, u).await);
     }
     render(UsersTemplate {
         prefix: &prefix,
         user: Some(&session.user),
         is_admin: session.user.is_admin,
-        users: &views,
+        can_create: allowed(&state, &session, Action::CreateUser).await,
+        rows: &rows,
         current_user_id: session.user.id,
     })
 }
@@ -806,11 +918,11 @@ async fn users_create(
         .await
     {
         Ok(new_user) => {
-            let view = build_user_view(&state, new_user).await;
+            let row = build_user_row(&state, &session, new_user).await;
             render_with_status(
                 UserRowTemplate {
                     prefix: &prefix,
-                    u: &view,
+                    row: &row,
                     current_user_id: session.user.id,
                     is_admin: session.user.is_admin,
                 },
@@ -819,6 +931,9 @@ async fn users_create(
         }
         Err(err) if err.is_unique_violation() => {
             (StatusCode::CONFLICT, "そのユーザー名は既に使われています").into_response()
+        }
+        Err(err @ Error::WeakPassword(_)) => {
+            (StatusCode::BAD_REQUEST, password_error_message(&err)).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "作成に失敗しました").into_response(),
     }
@@ -897,10 +1012,10 @@ async fn users_toggle_active(
         Ok(None) => return (StatusCode::NOT_FOUND, "ユーザーが見つかりません").into_response(),
         Err(err) => return mutation_error(&err, "更新に失敗しました"),
     };
-    let view = build_user_view(&state, updated).await;
+    let row = build_user_row(&state, &session, updated).await;
     render(UserRowTemplate {
         prefix: &prefix,
-        u: &view,
+        row: &row,
         current_user_id: session.user.id,
         is_admin: session.user.is_admin,
     })
@@ -944,10 +1059,10 @@ async fn users_toggle_admin(
     {
         return mutation_error(&err, "更新に失敗しました");
     }
-    let view = build_user_view(&state, target).await;
+    let row = build_user_row(&state, &session, target).await;
     render(UserRowTemplate {
         prefix: &prefix,
-        u: &view,
+        row: &row,
         current_user_id: session.user.id,
         is_admin: session.user.is_admin,
     })
@@ -1169,7 +1284,7 @@ async fn groups_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         return redirect_to_login(&prefix, is_htmx(&headers));
     };
     // 管理者は全グループ、一般ユーザーは所属グループのみ表示する。
-    let groups = if denied(&state, &session, Action::ReadGroups).await.is_none() {
+    let groups = if allowed(&state, &session, Action::ReadGroups).await {
         match state.db.groups().list_all(None).await {
             Ok(v) => v,
             Err(_) => return server_error_response(),
@@ -1180,11 +1295,17 @@ async fn groups_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             Err(_) => return server_error_response(),
         }
     };
+    let mut rows = Vec::with_capacity(groups.len());
+    for group in groups {
+        let can_write = allowed(&state, &session, Action::WriteGroup(group.id)).await;
+        rows.push(GroupRow { group, can_write });
+    }
     render(GroupsTemplate {
         prefix: &prefix,
         user: Some(&session.user),
         is_admin: session.user.is_admin,
-        groups: &groups,
+        can_create: allowed(&state, &session, Action::CreateGroup).await,
+        rows: &rows,
     })
 }
 
@@ -1223,8 +1344,10 @@ async fn groups_create(
         Ok(group) => render_with_status(
             GroupRowTemplate {
                 prefix: &prefix,
-                g: &group,
-                is_admin: session.user.is_admin,
+                row: &GroupRow {
+                    group,
+                    can_write: true,
+                },
             },
             StatusCode::CREATED,
         ),
@@ -1253,14 +1376,25 @@ async fn group_detail(
         Ok(None) => return (StatusCode::NOT_FOUND, "グループが見つかりません").into_response(),
         Err(_) => return server_error_response(),
     };
-    let members = state
-        .db
-        .groups()
-        .get_members(group_id, None)
-        .await
-        .unwrap_or_default();
-    let non_members = if session.user.is_admin {
-        let member_ids: std::collections::HashSet<Uuid> = members.iter().map(|u| u.id).collect();
+    render_group_detail(&state, &session, &group, None).await
+}
+
+/// グループ詳細を描画する。`update` は直前の更新の結果 (エラーなら文言)。
+async fn render_group_detail(
+    state: &Arc<AppState>,
+    session: &Session,
+    group: &Group,
+    update: Option<Result<(), &str>>,
+) -> Response {
+    let can_write = allowed(state, session, Action::WriteGroup(group.id)).await;
+    let can_manage_members = allowed(state, session, Action::ManageMembers(group.id)).await;
+    let can_list_users = allowed(state, session, Action::ReadUsers).await;
+    let Ok(members) = state.db.groups().list_memberships(group.id, None).await else {
+        return server_error_response();
+    };
+    let non_members = if can_manage_members && can_list_users {
+        let member_ids: std::collections::HashSet<Uuid> =
+            members.iter().map(|m| m.user.id).collect();
         state
             .db
             .users()
@@ -1273,15 +1407,40 @@ async fn group_detail(
     } else {
         Vec::new()
     };
+    let (Ok(granted), Ok(known)) = (
+        state.db.groups().permissions(group.id, None).await,
+        state.db.list_permissions(None).await,
+    ) else {
+        return server_error_response();
+    };
+    // 変更できない閲覧者には、付与済みの権限だけを見せる。
+    let permissions: Vec<PermissionRow> = known
+        .into_iter()
+        .map(|p| PermissionRow {
+            granted: granted.contains(&p.name),
+            can_change: if is_system_permission(&p.name) {
+                session.user.is_admin
+            } else {
+                can_write
+            },
+            name: p.name,
+            description: p.description,
+        })
+        .filter(|p| p.granted || p.can_change)
+        .collect();
     render(GroupDetailTemplate {
-        prefix: &prefix,
+        prefix: prefix(state),
         user: Some(&session.user),
         is_admin: session.user.is_admin,
-        group: &group,
+        group,
+        can_write,
+        can_manage_members,
+        can_list_users,
         members: &members,
         non_members: &non_members,
-        update_success: false,
-        update_error: None,
+        permissions: &permissions,
+        update_success: matches!(update, Some(Ok(()))),
+        update_error: update.and_then(Result::err),
     })
 }
 
@@ -1290,8 +1449,6 @@ struct GroupUpdateForm {
     name: String,
     #[serde(default)]
     description: String,
-    #[serde(default)]
-    is_admin: Option<String>,
 }
 
 async fn group_update(
@@ -1312,11 +1469,6 @@ async fn group_update(
         Ok(None) => return (StatusCode::NOT_FOUND, "グループが見つかりません").into_response(),
         Err(_) => return server_error_response(),
     };
-    if form.is_admin.is_some() != existing.is_admin {
-        if let Some(resp) = denied(&state, &session, Action::Administer).await {
-            return resp;
-        }
-    }
     let update = state
         .db
         .groups()
@@ -1325,45 +1477,23 @@ async fn group_update(
             GroupUpdate {
                 name: Some(form.name),
                 description: Some(form.description),
-                is_admin: Some(form.is_admin.is_some()),
+                ..Default::default()
             },
             None,
         )
         .await;
-    let (group_to_show, error_msg) = match update {
-        Ok(Some(g)) => (g, None),
-        Err(err) if err.is_unique_violation() => {
-            (existing, Some("そのグループ名は既に使われています"))
+    match update {
+        Ok(Some(g)) => render_group_detail(&state, &session, &g, Some(Ok(()))).await,
+        Ok(None) => (StatusCode::NOT_FOUND, "グループが見つかりません").into_response(),
+        Err(err) => {
+            let message = if err.is_unique_violation() {
+                "そのグループ名は既に使われています"
+            } else {
+                "更新に失敗しました"
+            };
+            render_group_detail(&state, &session, &existing, Some(Err(message))).await
         }
-        Err(Error::LastAdmin) => (existing, Some(LAST_ADMIN_MESSAGE)),
-        _ => (existing, Some("更新に失敗しました")),
-    };
-    let members = state
-        .db
-        .groups()
-        .get_members(group_id, None)
-        .await
-        .unwrap_or_default();
-    let member_ids: std::collections::HashSet<Uuid> = members.iter().map(|u| u.id).collect();
-    let non_members = state
-        .db
-        .users()
-        .list_all(None)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|u| !member_ids.contains(&u.id))
-        .collect::<Vec<_>>();
-    render(GroupDetailTemplate {
-        prefix: &prefix,
-        user: Some(&session.user),
-        is_admin: session.user.is_admin,
-        group: &group_to_show,
-        members: &members,
-        non_members: &non_members,
-        update_success: error_msg.is_none(),
-        update_error: error_msg,
-    })
+    }
 }
 
 async fn group_delete(
@@ -1387,7 +1517,12 @@ async fn group_delete(
 
 #[derive(Deserialize)]
 struct AddMemberForm {
-    user_id: Uuid,
+    /// 全ユーザーを閲覧できる場合の選択肢。
+    #[serde(default)]
+    user_id: Option<Uuid>,
+    /// 閲覧できない manager はユーザー名で指定する。
+    #[serde(default)]
+    username: Option<String>,
 }
 
 async fn group_add_member(
@@ -1407,22 +1542,31 @@ async fn group_add_member(
         Ok(Some(g)) => g,
         _ => return (StatusCode::NOT_FOUND, "対象が見つかりません").into_response(),
     };
-    let target = match state.db.users().get_by_id(form.user_id, None).await {
+    let target = match (form.user_id, &form.username) {
+        (Some(id), _) => state.db.users().get_by_id(id, None).await,
+        (None, Some(name)) => state.db.users().get_by_username(name, None).await,
+        (None, None) => Ok(None),
+    };
+    let target = match target {
         Ok(Some(u)) => u,
-        _ => return (StatusCode::NOT_FOUND, "対象が見つかりません").into_response(),
+        _ => return (StatusCode::NOT_FOUND, "ユーザーが見つかりません").into_response(),
     };
     match state
         .db
         .groups()
-        .add_user(group_id, form.user_id, None)
+        .add_user(group_id, target.id, None)
         .await
     {
         Ok(true) => render_with_status(
             MemberRowTemplate {
                 prefix: &prefix,
-                u: &target,
+                m: &Membership {
+                    user: target,
+                    role: GroupRole::Member,
+                },
                 group: &group,
-                is_admin: session.user.is_admin,
+                can_write: allowed(&state, &session, Action::WriteGroup(group_id)).await,
+                can_manage_members: true,
             },
             StatusCode::CREATED,
         ),
@@ -1446,6 +1590,299 @@ async fn group_remove_member(
     match state.db.groups().remove_user(group_id, user_id, None).await {
         Ok(true) => (StatusCode::OK, "").into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "メンバーが見つかりません").into_response(),
+        Err(err) => mutation_error(&err, "削除に失敗しました"),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetRoleForm {
+    role: GroupRole,
+}
+
+async fn group_set_role(
+    State(state): State<Arc<AppState>>,
+    Path((group_id, user_id)): Path<(i64, Uuid)>,
+    headers: HeaderMap,
+    Form(form): Form<SetRoleForm>,
+) -> Response {
+    let prefix = prefix(&state).to_string();
+    let Some(session) = current_user(&state, &headers).await else {
+        return redirect_to_login(&prefix, is_htmx(&headers));
+    };
+    if let Some(resp) = denied(&state, &session, Action::WriteGroup(group_id)).await {
+        return resp;
+    }
+    let groups = state.db.groups();
+    match groups.set_role(group_id, user_id, form.role, None).await {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::NOT_FOUND, "メンバーが見つかりません").into_response(),
+        Err(err) => return mutation_error(&err, "更新に失敗しました"),
+    }
+    let (Ok(Some(group)), Ok(Some(user))) = (
+        groups.get_by_id(group_id, None).await,
+        state.db.users().get_by_id(user_id, None).await,
+    ) else {
+        return server_error_response();
+    };
+    render(MemberRowTemplate {
+        prefix: &prefix,
+        m: &Membership {
+            user,
+            role: form.role,
+        },
+        group: &group,
+        can_write: true,
+        can_manage_members: true,
+    })
+}
+
+#[derive(Deserialize)]
+struct SetPermissionForm {
+    permission: String,
+    grant: bool,
+}
+
+async fn group_set_permission(
+    State(state): State<Arc<AppState>>,
+    Path(group_id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<SetPermissionForm>,
+) -> Response {
+    let prefix = prefix(&state).to_string();
+    let Some(session) = current_user(&state, &headers).await else {
+        return redirect_to_login(&prefix, is_htmx(&headers));
+    };
+    let action = Action::for_grant(group_id, &form.permission);
+    if let Some(resp) = denied(&state, &session, action).await {
+        return resp;
+    }
+    let groups = state.db.groups();
+    let result = if form.grant {
+        groups.grant(group_id, &form.permission, None).await
+    } else {
+        groups.revoke(group_id, &form.permission, None).await.map(drop)
+    };
+    if let Err(err) = result {
+        return mutation_error(&err, "更新に失敗しました");
+    }
+    // 自分の管理者権限やこのグループの扱いが変わると、他の行のボタンや見出しも
+    // 変わる。その場合は行だけでなくページ全体を読み込み直す。
+    if is_system_permission(&form.permission) {
+        let target = format!("{prefix}/groups/{group_id}");
+        return hx_redirect(&target);
+    }
+    let (Ok(Some(group)), Ok(known)) = (
+        groups.get_by_id(group_id, None).await,
+        state.db.list_permissions(None).await,
+    ) else {
+        return server_error_response();
+    };
+    let description = known
+        .into_iter()
+        .find(|p| p.name == form.permission)
+        .map(|p| p.description)
+        .unwrap_or_default();
+    render(PermissionRowTemplate {
+        prefix: &prefix,
+        group: &group,
+        p: &PermissionRow {
+            name: form.permission,
+            description,
+            granted: form.grant,
+            can_change: true,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Apps
+// ---------------------------------------------------------------------------
+
+/// アプリ画面はすべて管理者専用。ログイン確認と認可をまとめて行う。
+async fn admin_session(state: &AppState, headers: &HeaderMap) -> Result<Session, Box<Response>> {
+    let Some(session) = current_user(state, headers).await else {
+        return Err(Box::new(redirect_to_login(prefix(state), is_htmx(headers))));
+    };
+    match denied(state, &session, Action::Administer).await {
+        Some(resp) => Err(Box::new(resp)),
+        None => Ok(session),
+    }
+}
+
+async fn render_apps(state: &AppState, session: &Session, error: Option<&str>) -> Response {
+    let Ok(apps) = state.db.apps().list_all(None).await else {
+        return server_error_response();
+    };
+    render(AppsTemplate {
+        prefix: prefix(state),
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
+        apps: &apps,
+        error,
+    })
+}
+
+async fn render_app_detail(
+    state: &AppState,
+    session: &Session,
+    key: &str,
+    error: Option<&str>,
+) -> Response {
+    let app = match state.db.apps().get(key, None).await {
+        Ok(Some(app)) => app,
+        Ok(None) | Err(Error::InvalidArgument(_)) => {
+            return (StatusCode::NOT_FOUND, "アプリが見つかりません").into_response()
+        }
+        Err(_) => return server_error_response(),
+    };
+    let Ok(permissions) = state.db.apps().permissions(key, None).await else {
+        return server_error_response();
+    };
+    render(AppDetailTemplate {
+        prefix: prefix(state),
+        user: Some(&session.user),
+        is_admin: session.user.is_admin,
+        app: &app,
+        permissions: &permissions,
+        error,
+    })
+}
+
+async fn apps_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    match admin_session(&state, &headers).await {
+        Ok(session) => render_apps(&state, &session, None).await,
+        Err(resp) => *resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct AppCreateForm {
+    key: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn apps_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AppCreateForm>,
+) -> Response {
+    let session = match admin_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(resp) => return *resp,
+    };
+    let apps = state.db.apps();
+    // `put` は上書きになるため、作成フォームからは既存のアプリを変更させない。
+    if matches!(apps.get(&form.key, None).await, Ok(Some(_))) {
+        return render_apps(&state, &session, Some("そのキーは既に使われています")).await;
+    }
+    match apps.put(&form.key, &form.description, None).await {
+        Ok(app) => redirect_to(&format!("{}/apps/{}", prefix(&state), app.key)),
+        Err(Error::InvalidArgument(_)) => {
+            render_apps(&state, &session, Some("キーに使えない文字が含まれています")).await
+        }
+        Err(_) => render_apps(&state, &session, Some("作成に失敗しました")).await,
+    }
+}
+
+async fn app_detail(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    match admin_session(&state, &headers).await {
+        Ok(session) => render_app_detail(&state, &session, &key, None).await,
+        Err(resp) => *resp,
+    }
+}
+
+#[derive(Deserialize)]
+struct AppUpdateForm {
+    #[serde(default)]
+    description: String,
+}
+
+async fn app_update(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<AppUpdateForm>,
+) -> Response {
+    let session = match admin_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(resp) => return *resp,
+    };
+    // 削除済みのアプリを `put` で作り直してしまわないように確認する。
+    if !matches!(state.db.apps().get(&key, None).await, Ok(Some(_))) {
+        return (StatusCode::NOT_FOUND, "アプリが見つかりません").into_response();
+    }
+    match state.db.apps().put(&key, &form.description, None).await {
+        Ok(_) => redirect_to(&format!("{}/apps/{key}", prefix(&state))),
+        Err(_) => render_app_detail(&state, &session, &key, Some("更新に失敗しました")).await,
+    }
+}
+
+async fn app_delete(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = admin_session(&state, &headers).await {
+        return *resp;
+    }
+    match state.db.apps().delete(&key, None).await {
+        Ok(true) => (StatusCode::OK, "").into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "アプリが見つかりません").into_response(),
+        Err(err) => mutation_error(&err, "削除に失敗しました"),
+    }
+}
+
+#[derive(Deserialize)]
+struct AppPermissionForm {
+    /// `<app>/` を除いた名前。接頭辞は画面が固定で表示する。
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+async fn app_add_permission(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<AppPermissionForm>,
+) -> Response {
+    let session = match admin_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(resp) => return *resp,
+    };
+    let apps = state.db.apps();
+    let mut permissions = apps.permissions(&key, None).await.unwrap_or_default();
+    let added = Permission::new(format!("{key}/{}", form.name), form.description);
+    permissions.retain(|p| p.name != added.name);
+    permissions.push(added);
+    let error = match apps.set_permissions(&key, &permissions, None).await {
+        Ok(()) => return redirect_to(&format!("{}/apps/{key}", prefix(&state))),
+        Err(Error::InvalidArgument(_)) => "権限名に使えない文字が含まれています",
+        Err(_) => "追加に失敗しました",
+    };
+    render_app_detail(&state, &session, &key, Some(error)).await
+}
+
+async fn app_remove_permission(
+    State(state): State<Arc<AppState>>,
+    Path((key, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = admin_session(&state, &headers).await {
+        return *resp;
+    }
+    let apps = state.db.apps();
+    let Ok(mut permissions) = apps.permissions(&key, None).await else {
+        return server_error_response();
+    };
+    permissions.retain(|p| p.name != name);
+    match apps.set_permissions(&key, &permissions, None).await {
+        Ok(()) => (StatusCode::OK, "").into_response(),
         Err(err) => mutation_error(&err, "削除に失敗しました"),
     }
 }

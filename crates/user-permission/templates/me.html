@@ -37,6 +37,17 @@
     </form>
   </div>
 
+  {% if !permissions.is_empty() %}
+  <div class="bg-white p-6 rounded shadow">
+    <h2 class="font-semibold mb-3">自分の権限</h2>
+    <ul class="flex flex-wrap gap-2">
+      {% for p in permissions.iter() %}
+      <li class="bg-slate-100 px-3 py-1 rounded text-sm font-mono">{{ p }}</li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
   <div class="bg-white p-6 rounded shadow">
     <h2 class="font-semibold mb-3">所属グループ</h2>
     {% if !my_groups.is_empty() %}
