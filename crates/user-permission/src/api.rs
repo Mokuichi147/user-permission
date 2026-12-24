@@ -6,8 +6,8 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use user_permission_core::{
-    is_system_permission, Action, Group, GroupRole, GroupUpdate, PermissionSet, Principal, User,
-    UserUpdate, PERM_ADMIN,
+    is_system_permission, Action, App, Group, GroupRole, GroupUpdate, Permission, PermissionSet,
+    Principal, User, UserUpdate, PERM_ADMIN,
 };
 use uuid::Uuid;
 
@@ -169,6 +169,19 @@ pub struct MemberRolePut {
 }
 
 #[derive(Deserialize)]
+pub struct IntrospectQuery {
+    /// 指定すると、そのアプリの権限だけを返す。
+    #[serde(default)]
+    pub app: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct AppPut {
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Deserialize)]
 pub struct ServiceClientCreate {
     #[serde(default)]
     pub name: String,
@@ -248,6 +261,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/groups/:group_id/permissions/*permission",
             put(grant_group_permission).delete(revoke_group_permission),
+        )
+        .route("/permissions", get(list_permissions))
+        .route("/apps", get(list_apps))
+        .route("/apps/:key", get(get_app).put(put_app).delete(delete_app))
+        .route(
+            "/apps/:key/permissions",
+            get(list_app_permissions).put(set_app_permissions),
         )
         .route(
             "/service-clients",
@@ -360,14 +380,19 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Result<Json<ServerIn
 pub struct IntrospectResponse {
     pub server_id: String,
     pub principal: Principal,
+    /// 現在有効な権限 (含意は展開済み)。毎回 DB から求めるので、付与や剥奪は
+    /// 発行済みのトークンにもすぐ反映される。
+    pub permissions: PermissionSet,
 }
 
-/// Resolve the bearer token to its [`Principal`] (user or service client).
-/// Used by relay backends to delegate token classification to this server.
+/// Resolve the bearer token to its [`Principal`] (user or service client) and
+/// effective permissions. Apps call this to authorize their own users; relay
+/// backends use it to delegate token classification to this server.
 /// 応答には発行元の `server_id` を含み、リレークライアントが接続先の
 /// すり替わりを検出できるようにする。
 async fn introspect(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<IntrospectQuery>,
     headers: HeaderMap,
 ) -> Result<Json<IntrospectResponse>, ApiError> {
     let token = headers
@@ -376,15 +401,20 @@ async fn introspect(
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or_else(|| ApiError::unauthorized("missing token"))?;
-    let principal = state
+    let access = state
         .db
-        .resolve_principal(token)
+        .resolve_access(token)
         .await?
         .ok_or_else(|| ApiError::unauthorized("invalid or expired token"))?;
+    let permissions = match &query.app {
+        Some(key) => access.permissions.for_app(key),
+        None => access.permissions,
+    };
     let server_id = state.db.server_id().await?;
     Ok(Json(IntrospectResponse {
         server_id,
-        principal,
+        principal: access.principal,
+        permissions,
     }))
 }
 
@@ -787,6 +817,81 @@ async fn revoke_group_permission(
             "Permission not granted",
         ));
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 付与できるすべての権限 (システム権限とアプリ権限)。
+async fn list_permissions(
+    State(state): State<Arc<AppState>>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<Permission>>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    Ok(Json(state.db.list_permissions(None).await?))
+}
+
+async fn list_apps(
+    State(state): State<Arc<AppState>>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<App>>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    Ok(Json(state.db.apps().list_all(None).await?))
+}
+
+async fn find_app(state: &AppState, key: &str) -> Result<App, ApiError> {
+    state
+        .db
+        .apps()
+        .get(key, None)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "App not found"))
+}
+
+async fn get_app(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Caller(access): Caller,
+) -> Result<Json<App>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    Ok(Json(find_app(&state, &key).await?))
+}
+
+async fn put_app(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    AdminUser(_): AdminUser,
+    Json(body): Json<AppPut>,
+) -> Result<Json<App>, ApiError> {
+    Ok(Json(state.db.apps().put(&key, &body.description, None).await?))
+}
+
+async fn delete_app(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    AdminUser(_): AdminUser,
+) -> Result<StatusCode, ApiError> {
+    if !state.db.apps().delete(&key, None).await? {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "App not found"));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_app_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Caller(access): Caller,
+) -> Result<Json<Vec<Permission>>, ApiError> {
+    require(&state, &access, Action::ReadGroups).await?;
+    find_app(&state, &key).await?;
+    Ok(Json(state.db.apps().permissions(&key, None).await?))
+}
+
+async fn set_app_permissions(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    AdminUser(_): AdminUser,
+    Json(body): Json<Vec<Permission>>,
+) -> Result<StatusCode, ApiError> {
+    state.db.apps().set_permissions(&key, &body, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

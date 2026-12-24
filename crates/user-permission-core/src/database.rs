@@ -6,6 +6,7 @@ use jsonwebtoken::Algorithm;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
+use crate::app::{AppManager, Permission};
 use crate::error::{Error, Result};
 use crate::group::GroupManager;
 use crate::password::PasswordPolicy;
@@ -208,6 +209,30 @@ impl Database {
         GroupManager::new(self.backend.clone())
     }
 
+    pub fn apps(&self) -> AppManager {
+        AppManager::new(self.backend.clone())
+    }
+
+    /// 付与できるすべての権限 (システム権限と、登録済みアプリの権限)。
+    pub async fn list_permissions(&self, token: Option<&str>) -> Result<Vec<Permission>> {
+        match &*self.backend {
+            Backend::Local(local) => {
+                local.verify_if_present(token)?;
+                let rows =
+                    sqlx::query("SELECT * FROM permissions ORDER BY app_key IS NOT NULL, name")
+                        .fetch_all(&local.pool)
+                        .await?;
+                rows.iter().map(Permission::from_row).collect()
+            }
+            Backend::Relay(relay) => {
+                let bearer = relay.resolve_auth(token);
+                relay
+                    .request_json("GET", "/permissions", None, bearer.as_deref())
+                    .await
+            }
+        }
+    }
+
     pub fn service_clients(&self) -> ServiceClientManager {
         ServiceClientManager::new(self.backend.clone())
     }
@@ -329,7 +354,7 @@ impl Database {
                     _ => Ok(None),
                 }
             }
-            Backend::Relay(relay) => relay.introspect(token).await,
+            Backend::Relay(relay) => Ok(relay.introspect(token).await?.map(|(p, _)| p)),
         }
     }
 

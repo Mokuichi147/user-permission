@@ -10,7 +10,7 @@
 use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use uuid::Uuid;
 
-use crate::database::{Database, Principal};
+use crate::database::{Backend, Database, Principal};
 use crate::error::{Error, Result};
 use crate::group::GroupRole;
 use crate::permission::{
@@ -64,15 +64,41 @@ pub enum Action {
     WriteGroup(i64),
     /// 特定グループのメンバーの追加・削除。
     ManageMembers(i64),
-    /// システム権限の付与・剥奪、サービスクライアントの管理など、`admin` だけに
-    /// 許す操作。
+    /// システム権限の付与・剥奪、アプリやサービスクライアントの管理など、
+    /// `admin` だけに許す操作。
     Administer,
 }
 
 impl Database {
     /// トークンを検証し、呼び出し元とその権限を返す。無効・期限切れなら
     /// `Ok(None)`。
+    ///
+    /// アプリは [`Access::can`] で自分の権限を確認する。
+    ///
+    /// ```no_run
+    /// # async fn run(db: user_permission_core::Database, token: &str) -> user_permission_core::Result<()> {
+    /// if let Some(access) = db.resolve_access(token).await? {
+    ///     if access.can("wiki/page.edit") { /* 編集を許可 */ }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// リレー先が権限に未対応の旧バージョンの場合は、「権限なし」と区別できる
+    /// ように [`Error::Relay`] を返す。
     pub async fn resolve_access(&self, token: &str) -> Result<Option<Access>> {
+        if let Backend::Relay(relay) = &*self.backend {
+            return match relay.introspect(token).await? {
+                None => Ok(None),
+                Some((principal, Some(permissions))) => Ok(Some(Access {
+                    principal,
+                    permissions,
+                })),
+                Some((_, None)) => Err(Error::Relay {
+                    status: 200,
+                    body: "server does not report permissions; upgrade it".into(),
+                }),
+            };
+        }
         let Some(principal) = self.resolve_principal(token).await? else {
             return Ok(None);
         };

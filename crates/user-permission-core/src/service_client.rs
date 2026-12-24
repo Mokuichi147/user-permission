@@ -9,15 +9,17 @@ use sqlx::Row;
 use crate::database::Backend;
 use crate::error::{Error, Result};
 use crate::password::{hash, verify};
-use crate::permission::{PERM_GROUPS_READ, PERM_USERS_READ};
+use crate::permission::{app_of, validate_name, PERM_GROUPS_READ, PERM_USERS_READ};
 
 /// Read-only scope over the user directory.
 pub const SCOPE_USERS_READ: &str = PERM_USERS_READ;
 /// Read-only scope over groups and membership.
 pub const SCOPE_GROUPS_READ: &str = PERM_GROUPS_READ;
 
-/// Every scope a service client may be granted. There are deliberately no
-/// write or admin scopes: a service token can never mutate state.
+/// Every system scope a service client may be granted. There are deliberately no
+/// write or admin scopes: a service token can never mutate state here. App
+/// permissions (`<app>/<name>`) may be granted as well, since they only mean
+/// something to the app that defines them.
 pub const ALL_SCOPES: &[&str] = &[SCOPE_USERS_READ, SCOPE_GROUPS_READ];
 
 const CLIENT_ID_PREFIX: &str = "svc_";
@@ -71,11 +73,14 @@ impl ServiceClient {
     }
 }
 
-/// Reject any scope that is not part of [`ALL_SCOPES`]. This is what guarantees
-/// a service client can never request a write/admin capability.
+/// Reject any scope that is neither part of [`ALL_SCOPES`] nor an app permission
+/// name. This is what guarantees a service client can never request a
+/// write/admin capability. Whether an app permission is actually registered is
+/// checked separately by [`ServiceClientManager::create`].
 pub fn validate_scopes(scopes: &[String]) -> Result<()> {
     for s in scopes {
-        if !ALL_SCOPES.contains(&s.as_str()) {
+        let is_app_permission = app_of(s).is_some() && validate_name(s).is_ok();
+        if !is_app_permission && !ALL_SCOPES.contains(&s.as_str()) {
             return Err(Error::InvalidArgument(format!("unknown scope: {s}")));
         }
     }
@@ -118,6 +123,17 @@ impl ServiceClientManager {
         let secret_hash = hash(&secret)?;
         let scope_str = scopes.join(" ");
 
+        let mut tx = local.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for scope in scopes {
+            let known: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM permissions WHERE name = ?)")
+                    .bind(scope)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !known {
+                return Err(Error::InvalidArgument(format!("unknown scope: {scope}")));
+            }
+        }
         let row = sqlx::query(
             "INSERT INTO service_clients (client_id, secret_hash, name, scopes, expires_at) \
              VALUES (?, ?, ?, ?, ?) RETURNING *",
@@ -127,8 +143,9 @@ impl ServiceClientManager {
         .bind(name)
         .bind(&scope_str)
         .bind(expires_at)
-        .fetch_one(&local.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok((ServiceClient::from_row(&row)?, secret))
     }

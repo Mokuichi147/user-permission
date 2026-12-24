@@ -805,3 +805,21 @@ async fn revoking_admin_permission_respects_the_last_admin() {
         Err(Error::InvalidArgument(_))
     ));
 }
+
+#[tokio::test]
+async fn relay_reports_servers_without_permission_support() {
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+    // 権限に未対応の旧サーバーは `permissions` を返さない。
+    let server = MockServer::start().await;
+    Mock::given(matchers::path("/introspect"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "server_id": "s1",
+            "principal": {"kind": "service", "client_id": "svc_1", "scopes": ["users:read"]},
+        })))
+        .mount(&server)
+        .await;
+    let relay = Database::open_relay(server.uri()).unwrap();
+    assert!(relay.resolve_principal("t").await.unwrap().is_some());
+    assert!(matches!(relay.resolve_access("t").await, Err(Error::Relay { .. })));
+}

@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::database::Principal;
 use crate::error::{Error, Result};
+use crate::permission::PermissionSet;
 
 pub(crate) struct RelayBackend {
     client: reqwest::Client,
@@ -218,10 +219,15 @@ impl RelayBackend {
         Ok(resp.json().await?)
     }
 
-    /// Resolve `token` to its [`Principal`] via `POST /introspect`. Returns
+    /// Resolve `token` to its [`Principal`] and effective permissions via
+    /// `POST /introspect`. The permissions are `None` when the server predates
+    /// them, so callers can tell "none granted" from "unknown". Returns
     /// `Ok(None)` when the token is rejected (401), mirroring the local backend
     /// which returns `None` for an invalid/expired token rather than erroring.
-    pub(crate) async fn introspect(&self, token: &str) -> Result<Option<Principal>> {
+    pub(crate) async fn introspect(
+        &self,
+        token: &str,
+    ) -> Result<Option<(Principal, Option<PermissionSet>)>> {
         let resp = self.send("POST", "/introspect", None, Some(token)).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(None);
@@ -242,12 +248,19 @@ impl RelayBackend {
             status: 200,
             body: "no principal in /introspect response".into(),
         })?;
-        Ok(Some(serde_json::from_value(principal).map_err(|e| {
-            Error::Relay {
-                status: 200,
-                body: format!("invalid principal in /introspect response: {e}"),
-            }
-        })?))
+        let invalid = |what: &str, e: serde_json::Error| Error::Relay {
+            status: 200,
+            body: format!("invalid {what} in /introspect response: {e}"),
+        };
+        let principal =
+            serde_json::from_value(principal).map_err(|e| invalid("principal", e))?;
+        let permissions = body
+            .get("permissions")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|e| invalid("permissions", e))?;
+        Ok(Some((principal, permissions)))
     }
 
     /// Like `request_json` but returns `Ok(None)` on 404.

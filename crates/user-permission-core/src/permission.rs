@@ -33,6 +33,12 @@ pub fn is_system_permission(name: &str) -> bool {
     SYSTEM_PERMISSIONS.iter().any(|(n, _)| *n == name)
 }
 
+/// アプリ権限ならアプリの key を返す。`wiki/page.edit` → `wiki`。システム権限は
+/// `/` を含まないので `None` になる。
+pub fn app_of(name: &str) -> Option<&str> {
+    name.split_once('/').map(|(app, _)| app)
+}
+
 /// 権限名に使える文字だけで構成されているかを検査する。URL のパスや、空白
 /// 区切りの `scope` クレームにそのまま埋め込める文字に限っている。
 pub(crate) fn validate_name(name: &str) -> Result<()> {
@@ -90,6 +96,17 @@ impl PermissionSet {
         self.0.iter().map(String::as_str)
     }
 
+    /// アプリ `key` の権限だけを取り出す。
+    pub fn for_app(&self, key: &str) -> Self {
+        Self(
+            self.0
+                .iter()
+                .filter(|p| app_of(p) == Some(key))
+                .cloned()
+                .collect(),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -112,6 +129,11 @@ mod tests {
         let writer = PermissionSet::from_granted([PERM_USERS_WRITE]);
         assert_eq!(writer.iter().collect::<Vec<_>>(), [PERM_USERS_READ, PERM_USERS_WRITE]);
         assert!(!PermissionSet::from_granted([PERM_USERS_READ]).contains(PERM_USERS_WRITE));
+
+        // admin はアプリ権限を含まない。
+        let mixed = PermissionSet::from_granted([PERM_ADMIN, "wiki/page.edit", "wikipedia/x"]);
+        assert_eq!(mixed.for_app("wiki").iter().collect::<Vec<_>>(), ["wiki/page.edit"]);
+        assert!(admin.for_app("wiki").is_empty());
     }
 
     #[test]
