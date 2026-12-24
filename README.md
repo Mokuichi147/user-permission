@@ -30,6 +30,7 @@ async fn main() -> user_permission_core::Result<()> {
     // パスを渡すとローカル SQLite、URL を渡すと HTTP 中継になる
     let db = Database::open("app.db", Some("secret.key")).await?;
 
+    // 最初に作成したユーザーは自動的に管理者になる
     let alice = db.users().create("alice", "s3cret-pass", "Alice", None).await?;
     let token = db
         .login("alice", "s3cret-pass", Duration::from_secs(3600))
@@ -64,8 +65,15 @@ async fn main() -> anyhow::Result<()> {
 
 ```bash
 cargo install user-permission
+user-permission create-admin --username admin   # 最初の管理者を作成（パスワードは対話入力）
 user-permission serve --host 0.0.0.0 --port 8001 --prefix /api --webui
 ```
+
+`create-admin` は、有効な管理者がまだいないときだけ成功します。標準入力が端末でない場合は
+1 行をパスワードとして読みます。指定したユーザーが既に存在する場合は、パスワードを変えずに
+管理者へ昇格します。`--database` は `serve` と同じ値を指定してください。
+
+`serve` のオプション:
 
 | オプション | デフォルト | 説明 |
 |---|---|---|
@@ -78,8 +86,10 @@ user-permission serve --host 0.0.0.0 --port 8001 --prefix /api --webui
 | `--webui-prefix` | `/ui` | 管理画面のURLプレフィックス |
 | `--cookie-secure` | 無効 | セッションCookieに `Secure` 属性を付与（HTTPS運用時は必ず有効化） |
 | `--password-min-len` | `8` | パスワードの最小文字数 |
+| `--allow-registration` | 無効 | 認証なしのユーザー登録（`POST /users` と WebUI の登録画面）を受け付ける |
 
-> **Web 管理画面の移植状況**: 現在はプレースホルダ画面のみ提供しています。HTMX/Tailwind ベースの完全な管理画面は今後のリリースで再実装予定です。当面は REST API を利用してください。
+`--allow-registration` を付けても、有効な管理者がいない間は登録を拒否します。最初のユーザーが
+管理者になるため、先に登録した第三者に乗っ取られるのを防ぐためです。
 
 ### リレー（中継）
 
@@ -136,9 +146,13 @@ let db = Database::open_relay_pinned("http://central:8001", &server_id)?;
 バージョンが `ver` クレームとして埋め込まれ、検証時に DB の現在値と一致しない場合は
 無効扱いになります。
 
-- `db.revoke_tokens(user_id)` / `POST /users/{id}/revoke-tokens`（本人または管理者）で、
+- `db.revoke_tokens(user_id)` / `POST /users/{id}/revoke-tokens` で、
   そのユーザーの発行済みトークンをすべて失効
 - パスワード変更・アカウント無効化・WebUI からのログアウトでも自動的に失効
+- サービスクライアントのトークンは、クライアントの削除または有効期限切れで失効
+
+権限はトークンに含めず検証のたびに DB から求めるため、権限の付与・剥奪は失効操作を
+しなくても発行済みのトークンにすぐ反映されます。
 
 トレードオフ: 失効の単位はユーザー全体で、トークン個別の失効はできません（ログアウトは
 そのユーザーの全セッション・全トークンを無効化します）。検証のたびに SQLite への軽い
@@ -212,62 +226,150 @@ JWT は以前のバージョンでは HS256 で発行していました。移行
 
 ## REST API
 
-| メソッド | パス | 説明 | 認証 |
+「必要な権限」の意味は[権限](#権限)を参照してください。`admin` はすべての操作ができます。
+
+| メソッド | パス | 説明 | 必要な権限 |
 |---|---|---|---|
-| POST | `/token` | ログイン（`password` / `client_credentials` grant）。`server_id` を含む | 不要 |
-| POST | `/introspect` | トークンを principal（ユーザー / サービス）に解決。`{server_id, principal}` を返す | 必要 |
-| GET | `/server-info` | サーバー識別子（`server_id`）を返す | 不要 |
-| GET | `/me` | 現在のユーザー情報（`is_admin` を含む） | 必要 |
-| POST | `/users` | ユーザー作成 | 不要 |
-| GET | `/users` | ユーザー一覧（`?username=...` で username 完全一致検索） | 必要※ |
-| GET | `/users/{id}` | ユーザー取得 | 本人 or 管理者※ |
-| PATCH | `/users/{id}` | ユーザー更新 | 本人 or 管理者 |
-| DELETE | `/users/{id}` | ユーザー削除 | 本人 or 管理者 |
-| POST | `/users/{id}/revoke-tokens` | 発行済みトークンを全失効 | 本人 or 管理者 |
-| POST | `/groups` | グループ作成 | 管理者 |
-| GET | `/groups` | グループ一覧 | 必要※ |
-| GET | `/groups/{id}` | グループ取得 | 所属メンバー or 管理者※ |
-| PATCH | `/groups/{id}` | グループ更新 | 管理者 |
-| DELETE | `/groups/{id}` | グループ削除 | 管理者 |
-| POST | `/groups/{id}/members` | メンバー追加 | 管理者 |
-| DELETE | `/groups/{id}/members/{user_id}` | メンバー削除 | 管理者 |
-| GET | `/groups/{id}/members` | メンバー一覧 | 所属メンバー or 管理者※ |
-| GET | `/users/{id}/groups` | 所属グループ一覧 | 本人 or 管理者※ |
-| POST | `/service-clients` | サービスクライアント作成（secret を返却） | 管理者 |
-| GET | `/service-clients` | サービスクライアント一覧 | 管理者 |
-| DELETE | `/service-clients/{id}` | サービスクライアント削除 | 管理者 |
-| POST | `/service-clients/{id}/rotate` | secret の再生成 | 管理者 |
+| POST | `/token` | ログイン（`password` / `client_credentials` grant）。`server_id` を含む | 認証不要 |
+| GET | `/server-info` | サーバー識別子（`server_id`）を返す | 認証不要 |
+| POST | `/introspect` | トークンの持ち主と現在の権限を返す（`{server_id, principal, permissions}`）。`?app=wiki` でそのアプリの権限だけに絞る | ログインのみ |
+| GET | `/me` | 現在のユーザー情報（`is_admin` と `permissions` を含む） | ログインのみ |
+| POST | `/users` | ユーザー作成 | `users:write`（`--allow-registration` 時は認証不要） |
+| GET | `/users` | ユーザー一覧（`?username=...` で完全一致検索） | `users:read`（なければ自分だけを返す） |
+| GET | `/users/{id}` | ユーザー取得 | 本人 or `users:read` |
+| PATCH / DELETE | `/users/{id}` | ユーザー更新 / 削除 | 本人 or `users:write`※ |
+| POST | `/users/{id}/revoke-tokens` | 発行済みトークンを全失効 | 本人 or `users:write`※ |
+| GET | `/users/{id}/groups` | 所属グループ一覧 | 本人 or `users:read` |
+| GET | `/users/{id}/permissions` | 有効な権限の一覧 | 本人 or `users:read` |
+| POST | `/groups` | グループ作成 | `groups:write` |
+| GET | `/groups` | グループ一覧 | `groups:read`（なければ所属グループだけを返す） |
+| GET | `/groups/{id}` | グループ取得 | メンバー or `groups:read` |
+| PATCH / DELETE | `/groups/{id}` | グループ更新 / 削除 | `groups:write`※ |
+| GET | `/groups/{id}/members` | メンバー一覧（`role` を含む） | メンバー or `groups:read` |
+| POST | `/groups/{id}/members` | メンバー追加（`user_id` か `username` を指定） | manager or `groups:write`※ |
+| PUT | `/groups/{id}/members/{user_id}` | 役割の変更（`{"role": "manager"}`） | `groups:write`※ |
+| DELETE | `/groups/{id}/members/{user_id}` | メンバー削除 | manager or `groups:write`※ |
+| GET | `/groups/{id}/permissions` | グループに付与された権限 | メンバー or `groups:read` |
+| PUT / DELETE | `/groups/{id}/permissions/{permission}` | 権限の付与 / 剥奪 | アプリ権限: `groups:write`※、システム権限: `admin` |
+| GET | `/permissions` | 付与できるすべての権限 | `groups:read` |
+| GET | `/apps`、`/apps/{key}`、`/apps/{key}/permissions` | アプリとその権限の参照 | `groups:read` |
+| PUT / DELETE | `/apps/{key}` | アプリの登録・更新 / 削除 | `admin` |
+| PUT | `/apps/{key}/permissions` | アプリの権限一覧を置き換え | `admin` |
+| POST / GET | `/service-clients` | サービスクライアント作成（secret を返却） / 一覧 | `admin` |
+| DELETE | `/service-clients/{id}` | サービスクライアント削除 | `admin` |
+| POST | `/service-clients/{id}/rotate` | secret の再生成 | `admin` |
 
-### 閲覧範囲（最小権限）
+※ 対象がシステム権限を持つグループ、またはそのメンバーの場合は `admin` が必要です。
 
-※ の付いた読み取り系エンドポイントには次のポリシーが適用されます。
+権限が足りない場合は `403 Forbidden`、有効な管理者が 1 人もいなくなる操作（最後の管理者の
+削除・無効化・降格など）は `409 Conflict` になります。
 
-- **一般ユーザー**: 閲覧できるのは自分自身と自分の所属グループのみ。
-  `GET /users` は自分1件だけを返し、他ユーザー・非所属グループへのアクセスは
-  `403 Forbidden` になります（WebUI も同様で、ユーザー一覧は管理者専用）
-- **管理者**: ディレクトリ全体を閲覧可能
-- **サービストークン**: `users:read` / `groups:read` スコープを持つ
-  client_credentials トークンはディレクトリ全体を閲覧可能。アプリケーションから
-  ユーザー基盤全体を参照したい場合はこちらを使ってください
+## 権限
 
-## 管理者ロール
+権限は**グループに付与**し、ユーザーは所属グループの権限をすべて合わせて持ちます。
+種類は次の 2 つで、名前に `/` を含むかどうかで区別します。
 
-UserPermission サーバー自身の管理権限は `groups.is_admin = 1` のグループで表現します。
-このフラグが立った **管理者グループ** に所属しているユーザーが「UserPermission 管理者」です。
+| 種類 | 例 | 定義するもの | 意味 |
+|---|---|---|---|
+| システム権限 | `users:write` | UserPermission（固定） | UserPermission 自身の管理 |
+| アプリ権限 | `wiki/page.edit` | 各アプリ（登録制） | アプリが自由に決める |
 
-- 管理者は他ユーザーの編集・削除、グループの作成・更新・削除、メンバー管理が可能
-- 他ユーザーの管理者昇格/降格は、管理者グループへの加入/脱退で行う
-- 管理者グループは複数作れる（運用で分けたい場合）
-- **消費サービス側の「アプリ管理者」などの概念はこの権限とは別**で、通常のグループ（`is_admin = 0`）で自由に表現してください
+### システム権限
 
-### 初回セットアップ
+| 権限 | できること |
+|---|---|
+| `users:read` | 全ユーザーの閲覧 |
+| `users:write` | ユーザーの作成・編集・削除（`users:read` を含む） |
+| `groups:read` | 全グループ・アプリ・権限一覧の閲覧 |
+| `groups:write` | グループの作成・編集・削除、メンバー管理、アプリ権限の付与（`groups:read` を含む） |
+| `admin` | すべてのシステム権限に加え、システム権限の付与、アプリとサービスクライアントの管理 |
 
-最初に作成されたユーザーは **自動的に管理者グループに加入** します。`admin` という名前のグループが無ければ、`is_admin = 1` で新規作成されます。
+システム権限を持つグループとそのメンバーは `admin` だけが変更できます。`users:write` や
+`groups:write` を委譲された人が、管理者のパスワードを変えたり自分を管理者グループに入れたり
+して昇格することはできません。`admin` はアプリ権限を含まないため、管理者がアプリを使う場合も
+アプリ権限を付与してください。
 
-### 既存DBのマイグレーション
+API の `is_admin`（ユーザー・グループ）は、`admin` 権限の有無を表す派生値です。
 
-起動時には `groups.is_admin` 列の存在を確認し、無ければ `ALTER TABLE` で追加します。既存データは壊しません。
-v0.2.0 以降で作成された SQLite ファイルはそのまま使えます。
+### グループの manager
+
+グループのメンバーには `member` / `manager` の役割があります。`manager` は、システム権限が
+なくても自分のグループのメンバーを追加・削除できます。役割の変更と権限の付与はできません。
+
+### アプリ権限を使う
+
+1. **登録**: アプリと権限を登録します（WebUI の「アプリ」、または `admin` のトークンで API）。
+
+   ```bash
+   curl -X PUT "$BASE/apps/wiki" -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' -d '{"description": "社内 Wiki"}'
+   curl -X PUT "$BASE/apps/wiki/permissions" -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' \
+     -d '[{"name": "wiki/page.view", "description": "閲覧"}, {"name": "wiki/page.edit", "description": "編集"}]'
+   ```
+
+   `PUT` は何度実行しても同じ結果になるので、デプロイ時に毎回実行できます。一覧から外した
+   権限は削除されますが、まだ付与されている権限を外そうとすると `409 Conflict` になります。
+   アプリを削除すると、その権限と付与もすべて消えます。
+
+2. **付与**: グループに付与します（WebUI のグループ詳細、または API）。
+
+   ```bash
+   curl -X PUT "$BASE/groups/2/permissions/wiki/page.edit" -H "Authorization: Bearer $TOKEN"
+   ```
+
+3. **判定**: アプリは、ユーザーから受け取ったトークンで権限を確認します。
+
+   ```rust,ignore
+   let db = Database::open("http://central:8001", None).await?;
+
+   match db.resolve_access(&token).await? {
+       Some(access) if access.can("wiki/page.edit") => { /* 許可 */ }
+       Some(_) => { /* 403: 権限がない */ }
+       None => { /* 401: トークンが無効 */ }
+   }
+   ```
+
+   Rust 以外からは `POST /introspect` の `permissions` を参照してください。未登録の名前や
+   打ち間違えた名前は単に「権限なし」になります。
+
+同じプロセスに組み込む場合は `db.apps().put()` と `db.apps().set_permissions()` を起動時に
+呼べます。「この記事は作成者だけが編集できる」のような個別データごとの判定は、アプリ側で
+行ってください。
+
+### サービスクライアント
+
+バッチや他サーバーなど、ユーザーではない呼び出し元には `client_credentials` 用の
+サービスクライアントを使います。持てるのは `users:read` / `groups:read` とアプリ権限だけで、
+UserPermission のデータを変更することはできません。
+
+### 運用上の注意
+
+- `groups:write` を持つ人は、アプリ権限を自分の所属グループにも付与できます。どのアプリの
+  権限でも扱えるため、信頼できる人にだけ付与してください
+- `users:write` を持つ人は、システム権限を持たないユーザーのパスワードを変更できるため、
+  そのユーザーとしてログインできます
+- アプリが `/introspect` の結果をキャッシュすると、その間は権限の剥奪が反映されません
+- ユーザートークンに宛先の区別はなく、同じサーバーを使うどのアプリでも有効です。トークンを
+  受け取ったアプリはそのユーザーとして振る舞えるため、信頼できないアプリには渡さないでください
+
+### 以前のバージョンからの移行
+
+既存の DB は起動時に自動で移行します。`groups.is_admin` が立ったグループには `admin` 権限を
+付与し、列を削除します。実行前に `<db>.pre-permissions.bak` へバックアップを作成します。
+移行後の DB を以前のバージョンで開くことはできないため、戻す場合はバックアップを使ってください。
+
+発行済みのトークンはそのまま使えます。次の動作が変わります。
+
+- `POST /users` と WebUI の登録画面は、既定で認証なしでは使えません。以前と同じく誰でも
+  登録できるようにするには `--allow-registration`（組み込みでは `WebConfig::allow_registration`）
+  を指定してください
+- 最初の管理者は `create-admin` で作成します。core の `users().create()` を直接呼ぶ場合は、
+  これまでどおり最初のユーザーが管理者になります
+- JWT の `is_admin` クレームは廃止しました。`/me` または `/introspect` を参照してください
+- 有効な管理者がいなくなる操作は `Error::LastAdmin`（`409 Conflict`）で失敗します
+- リレー先が以前のバージョンの場合、`resolve_access()` は「権限なし」ではなくエラーを
+  返します。サーバーを先に更新してください
 
 ## データベーススキーマ
 
@@ -275,9 +377,14 @@ v0.2.0 以降で作成された SQLite ファイルはそのまま使えます�
 |---|---|
 | `users` | ユーザー情報（`username` は UNIQUE） |
 | `groups` | グループ情報（`name` は UNIQUE） |
-| `user_groups` | ユーザーとグループの多対多リレーション（複合PRIMARY KEY） |
+| `user_groups` | グループのメンバーと役割（`role` は `member` / `manager`） |
+| `apps` | 権限を登録したアプリ |
+| `permissions` | 付与できる権限（システム権限は `app_key` が NULL） |
+| `group_permissions` | グループに付与した権限 |
+| `service_clients` | サービスクライアント（secret は Argon2 ハッシュ） |
+| `meta` | `server_id` などサーバー固有の値 |
 
-ユーザーまたはグループを削除すると、関連する `user_groups` レコードも自動的に削除されます（CASCADE）。
+ユーザー・グループ・アプリを削除すると、関連するレコードも自動的に削除されます（CASCADE）。
 
 ## 開発
 
